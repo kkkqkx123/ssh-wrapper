@@ -1,0 +1,51 @@
+[
+  {
+    "name": "密码服务器",
+    "host": "192.0.2.10",
+    "port": 22,
+    "username": "root",
+    "password": "",
+    "passwordRef": "ssh-wrapper:密码服务器",
+    "jumpHost": "跳板机",
+    "allowedLocalPaths": [
+      "./tmp"
+    ],
+    "commandBlacklist": [
+      "(^|[;&|()\\s])rm(\\s|$)",
+      "(^|[;&|()\\s])shutdown(\\s|$)",
+      "(^|[;&|()\\s])reboot(\\s|$)"
+    ]
+  },
+  {
+    "name": "跳板机",
+    "host": "198.51.100.20",
+    "port": 22,
+    "username": "ubuntu",
+    "privateKey": "/path/to/jump_key",
+    "passphrase": "******",
+    "socksProxy": "socks5://127.0.0.1:1080"
+  },
+  {
+    "name": "密钥服务器",
+    "host": "198.51.100.10",
+    "port": 22,
+    "username": "deploy",
+    "privateKey": "/path/to/id_rsa",
+    "passphrase": "******",
+    "pty": false,
+    "allowedLocalPaths": [
+      "./tmp",
+      "./dist"
+    ],
+    "commandWhitelist": [
+      "^pwd$",
+      "^ls(\\s|$)",
+      "^cat\\s+/var/log/app\\.log$"
+    ],
+    "commandBlacklist": [
+      "(^|[;&|()\\s])rm(\\s|$)",
+      "(^|[;&|()\\s])shutdown(\\s|$)",
+      "(^|[;&|()\\s])reboot(\\s|$)"
+    ]
+  }
+]
