@@ -9,6 +9,7 @@ pub fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
     let mut help = false;
     let mut version = false;
     let mut no_cache = false;
+    let mut insecure_skip_host_key = false;
     let mut cache_ttl_ms = None;
     let mut remaining = Vec::new();
     while let Some(current) = args.next() {
@@ -17,6 +18,7 @@ pub fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
             "--version" | "-v" => version = true,
             "--json" => {}
             "--no-cache" => no_cache = true,
+            "--insecure-skip-host-key" => insecure_skip_host_key = true,
             "--cache-ttl" => {
                 let value = args
                     .next()
@@ -42,6 +44,7 @@ pub fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
         help,
         version,
         no_cache,
+        insecure_skip_host_key,
         cache_ttl_ms,
         args: remaining,
     })

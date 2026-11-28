@@ -33,6 +33,7 @@
     "privateKey": "/path/to/id_rsa",
     "passphrase": "******",
     "pty": false,
+    "keepaliveIntervalSecs": 20,
     "allowedLocalPaths": [
       "./tmp",
       "./dist"

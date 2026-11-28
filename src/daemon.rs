@@ -644,10 +644,12 @@ fn handle_daemon_stream<S: Read + Write>(
         crate::config::validate_command(&connection, command)?;
     }
     let key = build_connection_key(bound_config_path, &state.configs, &connection);
+    let host_key =
+        crate::known_hosts::HostKeyContext::for_connection(bound_config_path, &connection, false)?;
     if !state.connections.contains_key(&key) {
         let session = state.run_with_timeout(
             request.timeout.unwrap_or(30000),
-            connect_russh(&state.configs, &connection),
+            connect_russh(&state.configs, &connection, &host_key),
         )?;
         state.connections.insert(
             key.clone(),
@@ -699,7 +701,7 @@ fn handle_daemon_stream<S: Read + Write>(
                     });
                     let session = state.run_with_timeout(
                         request.timeout.unwrap_or(30000),
-                        connect_russh(&state.configs, &connection),
+                        connect_russh(&state.configs, &connection, &host_key),
                     )?;
                     let stdout = state
                         .run_with_timeout(

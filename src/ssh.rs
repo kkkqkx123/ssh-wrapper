@@ -15,16 +15,22 @@ pub trait SshStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
 
 impl<T> SshStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 
-pub struct RusshClient;
+pub struct RusshClient {
+    pub host_key: crate::known_hosts::HostKeyContext,
+}
 
 impl client::Handler for RusshClient {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::ssh_key::PublicKey,
+        server_public_key: &russh::keys::ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let fingerprint = crate::known_hosts::fingerprint_of(server_public_key);
+        match crate::known_hosts::verify_host_key(&self.host_key, &fingerprint) {
+            Ok(()) => Ok(true),
+            Err(error) => Err(russh::Error::IO(std::io::Error::other(error.to_string()))),
+        }
     }
 }
 
@@ -164,12 +170,16 @@ pub async fn connect_socks_proxy(connection: &Connection) -> AppResult<tokio::ne
 pub async fn connect_russh(
     configs: &[Connection],
     connection: &Connection,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<client::Handle<RusshClient>> {
-    let stream = open_connection_stream(configs, connection).await?;
-    connect_russh_over_stream(connection, stream).await
+    let stream = open_connection_stream(configs, connection, host_key).await?;
+    connect_russh_over_stream(connection, stream, host_key).await
 }
 
-async fn connect_russh_direct(connection: &Connection) -> AppResult<client::Handle<RusshClient>> {
+async fn connect_russh_direct(
+    connection: &Connection,
+    host_key: &crate::known_hosts::HostKeyContext,
+) -> AppResult<client::Handle<RusshClient>> {
     let stream: Box<dyn SshStream> = if connection.socks_proxy.is_some() {
         Box::new(connect_socks_proxy(connection).await?)
     } else {
@@ -177,15 +187,19 @@ async fn connect_russh_direct(connection: &Connection) -> AppResult<client::Hand
             tokio::net::TcpStream::connect((connection.host.as_str(), connection.port)).await?,
         )
     };
-    connect_russh_over_stream(connection, stream).await
+    connect_russh_over_stream(connection, stream, host_key).await
 }
 
 async fn connect_russh_over_stream(
     connection: &Connection,
     stream: Box<dyn SshStream>,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<client::Handle<RusshClient>> {
     let config = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(30)),
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(
+            connection.keepalive_interval_secs.unwrap_or(15),
+        )),
         preferred: Preferred {
             kex: Cow::Owned(vec![
                 russh::kex::CURVE25519,
@@ -209,7 +223,9 @@ async fn connect_russh_over_stream(
         },
         ..Default::default()
     };
-    let mut session = client::connect_stream(Arc::new(config), stream, RusshClient)
+    let mut session = client::connect_stream(Arc::new(config), stream, RusshClient {
+        host_key: host_key.clone(),
+    })
         .await
         .map_err(|error| {
             AppError::new(format!("Failed to establish SSH connection {}: {}", connection.name, error))
@@ -221,10 +237,12 @@ async fn connect_russh_over_stream(
 async fn open_connection_stream(
     configs: &[Connection],
     connection: &Connection,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<Box<dyn SshStream>> {
     if let Some(jump_name) = connection.jump_host.as_deref() {
         let jump = find_connection(configs, jump_name)?;
-        let jump_session = connect_russh_direct(jump).await?;
+        let jump_host_key = host_key.clone_for(jump);
+        let jump_session = connect_russh_direct(jump, &jump_host_key).await?;
         let channel = jump_session
             .channel_open_direct_tcpip(
                 connection.host.clone(),
@@ -366,8 +384,9 @@ pub async fn execute_remote_command_async(
     connection: &Connection,
     remote_command: &str,
     pty: bool,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<String> {
-    let session = connect_russh(configs, connection).await?;
+    let session = connect_russh(configs, connection, host_key).await?;
     let result =
         execute_remote_command_with_session_async(&session, connection, remote_command, pty).await;
     let _ = session
@@ -382,10 +401,11 @@ pub fn execute_remote_command(
     remote_command: &str,
     timeout_ms: u64,
     pty: bool,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<String> {
     crate::utils::run_with_timeout(
         timeout_ms,
-        execute_remote_command_async(configs, connection, remote_command, pty),
+        execute_remote_command_async(configs, connection, remote_command, pty, host_key),
     )
 }
 

@@ -32,6 +32,7 @@ pub struct RawConnection {
     pub socks_proxy: Option<String>,
     pub jump_host: Option<String>,
     pub pty: Option<bool>,
+    pub keepalive_interval_secs: Option<u64>,
     pub allowed_local_paths: Option<Vec<String>>,
     pub command_whitelist: Option<Vec<String>>,
     pub command_blacklist: Option<Vec<String>>,
@@ -55,6 +56,7 @@ pub struct Connection {
     pub socks_proxy: Option<String>,
     pub jump_host: Option<String>,
     pub pty: Option<bool>,
+    pub keepalive_interval_secs: Option<u64>,
     pub command_whitelist: Vec<PatternRule>,
     pub command_blacklist: Vec<PatternRule>,
 }
@@ -65,6 +67,7 @@ pub struct GlobalArgs {
     pub help: bool,
     pub version: bool,
     pub no_cache: bool,
+    pub insecure_skip_host_key: bool,
     pub cache_ttl_ms: Option<u64>,
     pub args: Vec<String>,
 }
@@ -351,6 +354,7 @@ pub fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connecti
         socks_proxy: entry.socks_proxy,
         jump_host: entry.jump_host,
         pty: entry.pty,
+        keepalive_interval_secs: entry.keepalive_interval_secs,
         command_whitelist: ensure_regex_array(entry.command_whitelist, "commandWhitelist", index)?,
         command_blacklist: ensure_regex_array(entry.command_blacklist, "commandBlacklist", index)?,
     })

@@ -42,6 +42,18 @@ pub async fn upload_file_with_session_async(
     local_path: &Path,
     remote_path: &str,
 ) -> AppResult<()> {
+    let sftp = open_sftp_session(session, connection).await?;
+    let result = upload_file_with_sftp_async(&sftp, connection, local_path, remote_path).await;
+    let _ = sftp.close().await;
+    result
+}
+
+pub async fn upload_file_with_sftp_async(
+    sftp: &SftpSession,
+    connection: &Connection,
+    local_path: &Path,
+    remote_path: &str,
+) -> AppResult<()> {
     let local_metadata = fs::metadata(local_path)?;
     let resume_meta = build_upload_resume_meta(&local_metadata);
     let file_size = resume_meta.file_size;
@@ -50,9 +62,8 @@ pub async fn upload_file_with_session_async(
     let mut last_error: Option<AppError> = None;
 
     for attempt in 1..=TRANSFER_MAX_RETRIES {
-        let sftp = open_sftp_session(session, connection).await?;
         let upload_result = upload_file_once(
-            &sftp,
+            sftp,
             connection,
             local_path,
             remote_path,
@@ -63,7 +74,6 @@ pub async fn upload_file_with_session_async(
             attempt,
         )
         .await;
-        let _ = sftp.close().await;
 
         match upload_result {
             Ok(()) => return Ok(()),
@@ -252,6 +262,17 @@ pub async fn download_file_with_session_async(
     local_path: &Path,
 ) -> AppResult<()> {
     let sftp = open_sftp_session(session, connection).await?;
+    let result = download_file_with_sftp_async(&sftp, connection, remote_path, local_path).await;
+    let _ = sftp.close().await;
+    result
+}
+
+pub async fn download_file_with_sftp_async(
+    sftp: &SftpSession,
+    connection: &Connection,
+    remote_path: &str,
+    local_path: &Path,
+) -> AppResult<()> {
     let mut remote_file = sftp.open(remote_path.to_string()).await.map_err(|error| {
         AppError::new(format!(
             "Failed to open remote file on {}: {}",
@@ -261,40 +282,187 @@ pub async fn download_file_with_session_async(
     let mut local_file = tokio::fs::File::create(local_path).await?;
     tokio::io::copy(&mut remote_file, &mut local_file).await?;
     local_file.shutdown().await?;
-    let _ = sftp.close().await;
     Ok(())
 }
 
 // --- async wrappers ---
 
-pub async fn upload_file_async(
+pub async fn upload_path_async(
     configs: &[Connection],
     connection: &Connection,
     local_path: &Path,
     remote_path: &str,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<()> {
-    let session = connect_russh(configs, connection).await?;
-    let result =
-        upload_file_with_session_async(&session, connection, local_path, remote_path).await;
+    let session = connect_russh(configs, connection, host_key).await?;
+    let result = if local_path.is_dir() {
+        upload_directory_with_session_async(&session, connection, local_path, remote_path).await
+    } else {
+        upload_file_with_session_async(&session, connection, local_path, remote_path).await
+    };
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "English")
         .await;
     result
 }
 
-pub async fn download_file_async(
+pub async fn download_path_async(
     configs: &[Connection],
     connection: &Connection,
     remote_path: &str,
     local_path: &Path,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<()> {
-    let session = connect_russh(configs, connection).await?;
-    let result =
-        download_file_with_session_async(&session, connection, remote_path, local_path).await;
+    let session = connect_russh(configs, connection, host_key).await?;
+    let sftp = open_sftp_session(&session, connection).await?;
+    let remote_is_dir = sftp
+        .metadata(remote_path.to_string())
+        .await
+        .map(|file| file.is_dir())
+        .unwrap_or(false);
+    let result = if remote_is_dir {
+        download_directory_with_sftp_async(&sftp, connection, remote_path, local_path).await
+    } else {
+        download_file_with_sftp_async(&sftp, connection, remote_path, local_path).await
+    };
+    let _ = sftp.close().await;
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "English")
         .await;
     result
+}
+
+// --- directory transfer ---
+
+pub async fn upload_directory_with_session_async(
+    session: &client::Handle<RusshClient>,
+    connection: &Connection,
+    local_dir: &Path,
+    remote_dir: &str,
+) -> AppResult<()> {
+    let sftp = open_sftp_session(session, connection).await?;
+    let result = upload_directory_with_sftp_async(&sftp, connection, local_dir, remote_dir).await;
+    let _ = sftp.close().await;
+    result
+}
+
+async fn upload_directory_with_sftp_async(
+    sftp: &SftpSession,
+    connection: &Connection,
+    local_dir: &Path,
+    remote_dir: &str,
+) -> AppResult<()> {
+    if !local_dir.is_dir() {
+        return Err(AppError::new(format!(
+            "Local path is not a directory: {}",
+            local_dir.display()
+        )));
+    }
+    let _ = sftp.create_dir(remote_dir.to_string()).await;
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    collect_local_entries(local_dir, local_dir, &mut files, &mut dirs)?;
+    for relative in &dirs {
+        let remote_sub = join_remote(remote_dir, relative);
+        let _ = sftp.create_dir(remote_sub).await;
+    }
+    for (local_file, relative) in &files {
+        let remote_target = join_remote(remote_dir, relative);
+        eprintln!("Uploading {} -> {}", local_file.display(), remote_target);
+        upload_file_with_sftp_async(sftp, connection, local_file, &remote_target).await?;
+    }
+    eprintln!("Directory upload completed: {} file(s)", files.len());
+    Ok(())
+}
+
+fn collect_local_entries(
+    root: &Path,
+    current: &Path,
+    files: &mut Vec<(std::path::PathBuf, String)>,
+    dirs: &mut Vec<String>,
+) -> AppResult<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".part") || name.ends_with(".part.meta") {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map(|item| item.to_string_lossy().to_string())
+            .unwrap_or(name);
+        if path.is_dir() {
+            dirs.push(relative);
+            collect_local_entries(root, &path, files, dirs)?;
+        } else if path.is_file() {
+            files.push((path, relative));
+        }
+    }
+    Ok(())
+}
+
+async fn download_directory_with_sftp_async(
+    sftp: &SftpSession,
+    connection: &Connection,
+    remote_dir: &str,
+    local_dir: &Path,
+) -> AppResult<()> {
+    fs::create_dir_all(local_dir)?;
+    let mut file_count = 0_u64;
+    download_dir_recursive(sftp, connection, remote_dir, local_dir, &mut file_count).await?;
+    eprintln!("Directory download completed: {} file(s)", file_count);
+    Ok(())
+}
+
+async fn download_dir_recursive(
+    sftp: &SftpSession,
+    connection: &Connection,
+    remote_dir: &str,
+    local_dir: &Path,
+    file_count: &mut u64,
+) -> AppResult<()> {
+    let entries = sftp.read_dir(remote_dir.to_string()).await.map_err(|error| {
+        AppError::new(format!(
+            "Failed to list remote directory {}: {}",
+            remote_dir, error
+        ))
+    })?;
+    for entry in entries {
+        let name = entry.file_name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let remote_child = join_remote(remote_dir, &name);
+        let local_child = local_dir.join(&name);
+        if entry.metadata().is_dir() {
+            fs::create_dir_all(&local_child)?;
+            Box::pin(download_dir_recursive(
+                sftp,
+                connection,
+                &remote_child,
+                &local_child,
+                file_count,
+            ))
+            .await?;
+        } else {
+            if let Some(parent) = local_child.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            eprintln!("Downloading {} -> {}", remote_child, local_child.display());
+            download_file_with_sftp_async(sftp, connection, &remote_child, &local_child).await?;
+            *file_count += 1;
+        }
+    }
+    Ok(())
+}
+
+fn join_remote(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{}{}", dir, name)
+    } else {
+        format!("{}/{}", dir, name)
+    }
 }
 
 // --- sync wrappers ---
@@ -304,14 +472,16 @@ pub fn upload_file(
     connection: &Connection,
     local_path: &Path,
     remote_path: &str,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<()> {
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| AppError::new(format!("Failed to create tokio runtime: {}", error)))?;
-    runtime.block_on(upload_file_async(
+    runtime.block_on(upload_path_async(
         configs,
         connection,
         local_path,
         remote_path,
+        host_key,
     ))
 }
 
@@ -320,10 +490,16 @@ pub fn download_file(
     connection: &Connection,
     remote_path: &str,
     local_path: &Path,
-    timeout_ms: u64,
+    _timeout_ms: u64,
+    host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<()> {
-    crate::utils::run_with_timeout(
-        timeout_ms,
-        download_file_async(configs, connection, remote_path, local_path),
-    )
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|error| AppError::new(format!("Failed to create tokio runtime: {}", error)))?;
+    runtime.block_on(download_path_async(
+        configs,
+        connection,
+        remote_path,
+        local_path,
+        host_key,
+    ))
 }
