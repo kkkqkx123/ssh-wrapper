@@ -99,6 +99,7 @@ pub async fn upload_file_with_sftp_async(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_file_once(
     sftp: &SftpSession,
     connection: &Connection,
@@ -173,10 +174,7 @@ async fn ensure_upload_resume_meta(
     resume_meta: &UploadResumeMeta,
 ) -> AppResult<()> {
     let expected = serde_json::to_vec(resume_meta)?;
-    let current = match sftp.read(temp_remote_meta_path.to_string()).await {
-        Ok(bytes) => Some(bytes),
-        Err(_) => None,
-    };
+    let current = sftp.read(temp_remote_meta_path.to_string()).await.ok();
     if current.as_deref() == Some(expected.as_slice()) {
         return Ok(());
     }
@@ -189,15 +187,16 @@ async fn ensure_upload_resume_meta(
             OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
         )
         .await
-        .map_err(|error| AppError::new(format!("Failed to open resume metadata file: {}", error)))?;
+        .map_err(|error| {
+            AppError::new(format!("Failed to open resume metadata file: {}", error))
+        })?;
     meta_file
         .write_all(&expected)
         .await
         .map_err(|error| AppError::new(format!("Failed to write resume metadata: {}", error)))?;
-    meta_file
-        .shutdown()
-        .await
-        .map_err(|error| AppError::new(format!("Failed to close resume metadata file: {}", error)))?;
+    meta_file.shutdown().await.map_err(|error| {
+        AppError::new(format!("Failed to close resume metadata file: {}", error))
+    })?;
     Ok(())
 }
 
@@ -250,6 +249,28 @@ fn print_upload_progress(uploaded: u64, total: u64, attempt: usize) -> AppResult
         "Upload progress: {}% ({}/{} bytes, attempt {})",
         percent, uploaded, total, attempt
     );
+    Ok(())
+}
+
+pub async fn upload_bytes_with_sftp_async(
+    sftp: &SftpSession,
+    bytes: &[u8],
+    remote_path: &str,
+) -> AppResult<()> {
+    let mut remote_file = sftp
+        .open_with_flags(
+            remote_path.to_string(),
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+        )
+        .await
+        .map_err(|error| {
+            AppError::new(format!(
+                "Failed to open remote file {}: {}",
+                remote_path, error
+            ))
+        })?;
+    remote_file.write_all(bytes).await?;
+    remote_file.shutdown().await?;
     Ok(())
 }
 
@@ -422,12 +443,15 @@ async fn download_dir_recursive(
     local_dir: &Path,
     file_count: &mut u64,
 ) -> AppResult<()> {
-    let entries = sftp.read_dir(remote_dir.to_string()).await.map_err(|error| {
-        AppError::new(format!(
-            "Failed to list remote directory {}: {}",
-            remote_dir, error
-        ))
-    })?;
+    let entries = sftp
+        .read_dir(remote_dir.to_string())
+        .await
+        .map_err(|error| {
+            AppError::new(format!(
+                "Failed to list remote directory {}: {}",
+                remote_dir, error
+            ))
+        })?;
     for entry in entries {
         let name = entry.file_name();
         if name == "." || name == ".." {

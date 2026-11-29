@@ -84,10 +84,7 @@ pub fn parse_forward_args(argv: Vec<String>) -> AppResult<ForwardArgs> {
     let mut args = global.args.clone();
     let connection_option = crate::args::take_option(&mut args, &["--connection", "-c"])?;
     let mut forwards = Vec::new();
-    loop {
-        let Some(spec) = crate::args::take_option(&mut args, &["--local", "-L"])? else {
-            break;
-        };
+    while let Some(spec) = crate::args::take_option(&mut args, &["--local", "-L"])? {
         forwards.push(parse_forward_spec(&spec)?);
     }
     let connection_positional = crate::args::take_positional(&mut args, "connectionName")?;
@@ -166,9 +163,11 @@ async fn forward_session(
                     {
                         Ok(channel) => {
                             let mut remote_stream = channel.into_stream();
-                            if let Err(error) =
-                                tokio::io::copy_bidirectional(&mut client_stream, &mut remote_stream)
-                                    .await
+                            if let Err(error) = tokio::io::copy_bidirectional(
+                                &mut client_stream,
+                                &mut remote_stream,
+                            )
+                            .await
                             {
                                 eprintln!("Forwarded connection from {} failed: {}", peer, error);
                             }
@@ -191,7 +190,10 @@ async fn forward_session(
     );
     let shutdown = tokio::signal::ctrl_c().await;
     if let Err(error) = shutdown {
-        return Err(AppError::new(format!("Failed to listen for Ctrl-C: {}", error)));
+        return Err(AppError::new(format!(
+            "Failed to listen for Ctrl-C: {}",
+            error
+        )));
     }
     eprintln!("Shutting down forwards");
     for task in listener_tasks {

@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "profiles": {
+    "linkrs": {
+      "connection": "devs",
+      "kind": "code",
+      "localRoot": "/home/kkkqkx/code/linkrs",
+      "remoteRoot": "/data/kkkqkx/linkrs/repo",
+      "stagingDir": "/data/kkkqkx/linkrs",
+      "include": ["Cargo.lock"],
+      "exclude": [
+        "target",
+        ".git",
+        "node_modules",
+        "graphdb-ben",
+        "logs",
+        "benches/results",
+        "**/__pycache__",
+        "docs/archive/perf/raw-*"
+      ],
+      "preserve": ["target", "data"],
+      "delete": "tracked",
+      "verify": { "mode": "count+size" },
+      "bundle": {
+        "format": "tar.zst",
+        "nameTemplate": "linkrs-src-{sha}.tar.zst",
+        "strategy": "overlay",
+        "stripComponents": 1,
+        "buildInfo": true,
+        "keepPackages": 2
+      }
+    },
+    "mtl": {
+      "connection": "devs",
+      "kind": "code",
+      "localRoot": "/home/kkkqkx/code/mtl",
+      "remoteRoot": "/data/kkkqkx/mtl",
+      "delete": "tracked",
+      "bundle": {
+        "format": "tar.zst",
+        "nameTemplate": "mtl-src-{sha}.tar.zst",
+        "strategy": "overlay",
+        "stripComponents": 1
+      }
+    },
+    "dvw": {
+      "connection": "board",
+      "kind": "code",
+      "localRoot": "/home/kkkqkx/code/dvw",
+      "remoteRoot": "~/code/dvw/src",
+      "stagingDir": "/tmp",
+      "bundle": {
+        "format": "tar.gz",
+        "nameTemplate": "dvw-src-{sha}.tar.gz",
+        "strategy": "swap",
+        "stripComponents": 1,
+        "buildInfo": false,
+        "gitRef": "HEAD"
+      }
+    },
+    "zlm": {
+      "connection": "i568",
+      "kind": "artifact",
+      "localRoot": "/home/kkkqkx/build/zlmediakit/release/linux/Release",
+      "remoteRoot": "/opt/zlmediakit",
+      "include": [
+        "MediaServer",
+        "config.ini",
+        "default.pem",
+        "www/**",
+        "NotoSansSC-Regular.otf",
+        "LICENSE.NotoSansSC.txt",
+        "systemd/**"
+      ],
+      "deny": ["**/*.so", "**/libssl*", "**/libav*", "test_*"],
+      "delete": "none",
+      "verify": { "mode": "count" }
+    }
+  }
+}

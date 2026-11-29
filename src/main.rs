@@ -1,11 +1,14 @@
 mod args;
+mod bundle;
 mod config;
 mod daemon;
 mod error;
 mod forward;
 mod known_hosts;
+mod manifest;
 mod shell;
 mod ssh;
+mod sync;
 mod transfer;
 mod utils;
 
@@ -35,6 +38,7 @@ Commands:
   download (sshdownload)   Download a remote file/directory to the local machine
   shell                    Open an interactive remote shell session
   forward                  Local port forwarding (-L) to a remote host
+  sync                     Project-level bundle/incremental/artifact sync
   stop-daemon              Stop the background daemon bound to the config
   help [command]           Show help for a command
   version                  Show version
@@ -268,12 +272,13 @@ fn run(argv: Vec<String>) -> AppResult<()> {
         "--version" | "-v" | "version" => print_version(),
         "help" => print_help(args.first().map(String::as_str).unwrap_or("ssh-wrapper")),
         "init-config" => config::init_config(),
-        "list" => run_list(args.to_vec()),
-        "exec" => run_exec(args.to_vec()),
-        "upload" => run_upload(args.to_vec()),
-        "download" => run_download(args.to_vec()),
+        "list" | "sshls" => run_list(args.to_vec()),
+        "exec" | "sshx" => run_exec(args.to_vec()),
+        "upload" | "sshupload" => run_upload(args.to_vec()),
+        "download" | "sshdownload" => run_download(args.to_vec()),
         "shell" => run_shell(args.to_vec()),
         "forward" => run_forward(args.to_vec()),
+        "sync" => run_sync(args.to_vec()),
         "stop-daemon" => run_stop_daemon(args.to_vec()),
         "__daemon" => run_daemon(args.to_vec()),
         _ => Err(AppError::new(format!(
@@ -297,11 +302,14 @@ fn print_help(name: &str) -> AppResult<()> {
         "download" | "sshdownload" => HELP_DOWNLOAD,
         "shell" => HELP_SHELL,
         "forward" => HELP_FORWARD,
+        "sync" => sync::HELP_SYNC,
         "stop-daemon" => HELP_STOP_DAEMON,
-        _ => return Err(AppError::new(format!(
-            "Unknown command: {}. Run `ssh-wrapper --help` to view the instructions",
-            name
-        ))),
+        _ => {
+            return Err(AppError::new(format!(
+                "Unknown command: {}. Run `ssh-wrapper --help` to view the instructions",
+                name
+            )))
+        }
     };
     println!("{}", help.trim());
     Ok(())
@@ -335,6 +343,11 @@ fn run_list(argv: Vec<String>) -> AppResult<()> {
         .collect();
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
+}
+
+fn run_sync(argv: Vec<String>) -> AppResult<()> {
+    let cli = sync::parse_sync_args(argv)?;
+    sync::run(cli)
 }
 
 fn run_stop_daemon(argv: Vec<String>) -> AppResult<()> {
@@ -371,7 +384,11 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
     config::validate_command(connection, &command)?;
     let remote_command = match parsed.directory {
         Some(ref directory) => {
-            format!("cd -- {} && {}", utils::shell_json_quote(directory)?, command)
+            format!(
+                "cd -- {} && {}",
+                utils::shell_single_quote(directory),
+                command
+            )
         }
         None => command.clone(),
     };
@@ -411,12 +428,19 @@ fn run_upload(argv: Vec<String>) -> AppResult<()> {
     let connection = find_connection(&configs, &parsed.connection_name)?;
     if parsed.global.no_cache {
         let local_path = path_absolute_from(Path::new(&parsed.local_path), &env::current_dir()?)?;
+        utils::ensure_local_path_allowed(connection, &local_path)?;
         let host_key = known_hosts::HostKeyContext::for_connection(
             &parsed.global.config_path,
             connection,
             parsed.global.insecure_skip_host_key,
         )?;
-        upload_file(&configs, connection, &local_path, &parsed.remote_path, &host_key)?;
+        upload_file(
+            &configs,
+            connection,
+            &local_path,
+            &parsed.remote_path,
+            &host_key,
+        )?;
     } else {
         request_daemon_transfer(&parsed, "upload")?;
     }
@@ -479,6 +503,7 @@ fn run_download(argv: Vec<String>) -> AppResult<()> {
     let connection = find_connection(&configs, &parsed.connection_name)?;
     if parsed.global.no_cache {
         let local_path = path_absolute_from(Path::new(&parsed.local_path), &env::current_dir()?)?;
+        utils::ensure_local_path_allowed(connection, &local_path)?;
         if let Some(parent) = local_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -487,7 +512,14 @@ fn run_download(argv: Vec<String>) -> AppResult<()> {
             connection,
             parsed.global.insecure_skip_host_key,
         )?;
-        download_file(&configs, connection, &parsed.remote_path, &local_path, 30000, &host_key)?;
+        download_file(
+            &configs,
+            connection,
+            &parsed.remote_path,
+            &local_path,
+            30000,
+            &host_key,
+        )?;
     } else {
         request_daemon_transfer(&parsed, "download")?;
     }

@@ -1,6 +1,4 @@
-use crate::config::{
-    find_connection, parse_socks_proxy, Connection, SocksProxy,
-};
+use crate::config::{find_connection, parse_socks_proxy, Connection, SocksProxy};
 use crate::error::{AppError, AppResult};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::{client, ChannelMsg, Disconnect, Preferred};
@@ -36,10 +34,7 @@ impl client::Handler for RusshClient {
 
 // --- SOCKS5 ---
 
-async fn read_exact_async(
-    stream: &mut tokio::net::TcpStream,
-    length: usize,
-) -> AppResult<Vec<u8>> {
+async fn read_exact_async(stream: &mut tokio::net::TcpStream, length: usize) -> AppResult<Vec<u8>> {
     let mut buffer = vec![0_u8; length];
     stream.read_exact(&mut buffer).await?;
     Ok(buffer)
@@ -142,7 +137,11 @@ async fn read_socks_connect_response(stream: &mut tokio::net::TcpStream) -> AppR
             let len = read_exact_async(stream, 1).await?[0] as usize;
             read_exact_async(stream, len).await?;
         }
-        _ => return Err(AppError::new("SOCKS5 connect response has an unknown address type")),
+        _ => {
+            return Err(AppError::new(
+                "SOCKS5 connect response has an unknown address type",
+            ))
+        }
     }
     read_exact_async(stream, 2).await?;
     Ok(())
@@ -183,9 +182,7 @@ async fn connect_russh_direct(
     let stream: Box<dyn SshStream> = if connection.socks_proxy.is_some() {
         Box::new(connect_socks_proxy(connection).await?)
     } else {
-        Box::new(
-            tokio::net::TcpStream::connect((connection.host.as_str(), connection.port)).await?,
-        )
+        Box::new(tokio::net::TcpStream::connect((connection.host.as_str(), connection.port)).await?)
     };
     connect_russh_over_stream(connection, stream, host_key).await
 }
@@ -223,13 +220,20 @@ async fn connect_russh_over_stream(
         },
         ..Default::default()
     };
-    let mut session = client::connect_stream(Arc::new(config), stream, RusshClient {
-        host_key: host_key.clone(),
-    })
-        .await
-        .map_err(|error| {
-            AppError::new(format!("Failed to establish SSH connection {}: {}", connection.name, error))
-        })?;
+    let mut session = client::connect_stream(
+        Arc::new(config),
+        stream,
+        RusshClient {
+            host_key: host_key.clone(),
+        },
+    )
+    .await
+    .map_err(|error| {
+        AppError::new(format!(
+            "Failed to establish SSH connection {}: {}",
+            connection.name, error
+        ))
+    })?;
     authenticate_russh(connection, &mut session).await?;
     Ok(session)
 }
@@ -276,7 +280,10 @@ async fn authenticate_russh(
             .authenticate_password(connection.username.clone(), password.to_string())
             .await
             .map_err(|error| {
-                AppError::new(format!("SSH password authentication error for {}: {}", connection.name, error))
+                AppError::new(format!(
+                    "SSH password authentication error for {}: {}",
+                    connection.name, error
+                ))
             })?;
         if !auth.success() {
             return Err(AppError::new(format!(
@@ -286,10 +293,12 @@ async fn authenticate_russh(
         }
         return Ok(());
     }
-    let private_key = connection
-        .private_key
-        .as_deref()
-        .ok_or_else(|| AppError::new(format!("Connection {} has no private key configured", connection.name)))?;
+    let private_key = connection.private_key.as_deref().ok_or_else(|| {
+        AppError::new(format!(
+            "Connection {} has no private key configured",
+            connection.name
+        ))
+    })?;
     let key_pair =
         load_secret_key(private_key, connection.passphrase.as_deref()).map_err(|error| {
             AppError::new(format!(
@@ -314,7 +323,10 @@ async fn authenticate_russh(
         )
         .await
         .map_err(|error| {
-            AppError::new(format!("SSH publickey authentication error for {}: {}", connection.name, error))
+            AppError::new(format!(
+                "SSH publickey authentication error for {}: {}",
+                connection.name, error
+            ))
         })?;
     if !auth.success() {
         return Err(AppError::new(format!(
@@ -334,7 +346,10 @@ pub async fn execute_remote_command_with_session_async(
     pty: bool,
 ) -> AppResult<String> {
     let mut channel = session.channel_open_session().await.map_err(|error| {
-        AppError::new(format!("Failed to open session channel on {}: {}", connection.name, error))
+        AppError::new(format!(
+            "Failed to open session channel on {}: {}",
+            connection.name, error
+        ))
     })?;
     if pty {
         channel
@@ -348,7 +363,10 @@ pub async fn execute_remote_command_with_session_async(
             })?;
     }
     channel.exec(true, remote_command).await.map_err(|error| {
-        AppError::new(format!("Failed to exec command on {}: {}", connection.name, error))
+        AppError::new(format!(
+            "Failed to exec command on {}: {}",
+            connection.name, error
+        ))
     })?;
 
     let mut stdout = Vec::new();

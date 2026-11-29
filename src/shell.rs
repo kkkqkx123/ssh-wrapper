@@ -123,17 +123,11 @@ pub fn run_shell_sync(
         }
         let (rows, cols) = terminal_size(stdin_fd);
         let directory = parsed.directory.clone();
-        let runtime = tokio::runtime::Runtime::new().map_err(|error| {
-            AppError::new(format!("Failed to create tokio runtime: {}", error))
-        })?;
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|error| AppError::new(format!("Failed to create tokio runtime: {}", error)))?;
         let _raw = RawModeGuard::enter(stdin_fd)?;
         let exit_code = runtime.block_on(shell_session(
-            configs,
-            connection,
-            host_key,
-            rows,
-            cols,
-            directory,
+            configs, connection, host_key, rows, cols, directory,
         ))?;
         Ok(exit_code)
     }
@@ -149,15 +143,12 @@ async fn shell_session(
     directory: Option<String>,
 ) -> AppResult<i32> {
     let session = connect_russh(configs, connection, host_key).await?;
-    let mut channel = session
-        .channel_open_session()
-        .await
-        .map_err(|error| {
-            AppError::new(format!(
-                "Failed to open session channel on {}: {}",
-                connection.name, error
-            ))
-        })?;
+    let mut channel = session.channel_open_session().await.map_err(|error| {
+        AppError::new(format!(
+            "Failed to open session channel on {}: {}",
+            connection.name, error
+        ))
+    })?;
     channel
         .request_pty(true, "xterm", cols, rows, 0, 0, &[])
         .await
@@ -167,26 +158,20 @@ async fn shell_session(
                 connection.name, error
             ))
         })?;
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|error| {
+    channel.request_shell(true).await.map_err(|error| {
+        AppError::new(format!(
+            "Failed to request shell on {}: {}",
+            connection.name, error
+        ))
+    })?;
+    if let Some(directory) = directory.as_deref() {
+        let command = format!("cd -- {} \r", crate::utils::shell_single_quote(directory));
+        channel.data(command.as_bytes()).await.map_err(|error| {
             AppError::new(format!(
-                "Failed to request shell on {}: {}",
+                "Failed to send initial command on {}: {}",
                 connection.name, error
             ))
         })?;
-    if let Some(directory) = directory.as_deref() {
-        let command = format!("cd -- {} \r", crate::utils::shell_json_quote(directory)?);
-        channel
-            .data(command.as_bytes())
-            .await
-            .map_err(|error| {
-                AppError::new(format!(
-                    "Failed to send initial command on {}: {}",
-                    connection.name, error
-                ))
-            })?;
     }
 
     let mut stdin = tokio::io::stdin();

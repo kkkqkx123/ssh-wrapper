@@ -23,7 +23,10 @@ pub fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
                 let value = args
                     .next()
                     .ok_or_else(|| AppError::new("--cache-ttl is missing milliseconds value"))?;
-                let ttl = normalize_positive_u64(&value, "cache-ttl must be a positive integer milliseconds value")?;
+                let ttl = normalize_positive_u64(
+                    &value,
+                    "cache-ttl must be a positive integer milliseconds value",
+                )?;
                 cache_ttl_ms = Some(ttl);
             }
             "--config" => {
@@ -57,16 +60,25 @@ pub fn take_option(args: &mut Vec<String>, names: &[&str]) -> AppResult<Option<S
         .filter_map(|(index, item)| names.contains(&item.as_str()).then_some(index))
         .collect();
     if indexes.len() > 1 {
-        return Err(AppError::new(format!("Parameter duplicate declaration: {}", names[0])));
+        return Err(AppError::new(format!(
+            "Parameter duplicate declaration: {}",
+            names[0]
+        )));
     }
     let Some(index) = indexes.first().copied() else {
         return Ok(None);
     };
     let Some(value) = args.get(index + 1).cloned() else {
-        return Err(AppError::new(format!("{} is missing parameter values", args[index])));
+        return Err(AppError::new(format!(
+            "{} is missing parameter values",
+            args[index]
+        )));
     };
     if value.starts_with("--") {
-        return Err(AppError::new(format!("{} is missing parameter values", args[index])));
+        return Err(AppError::new(format!(
+            "{} is missing parameter values",
+            args[index]
+        )));
     }
     args.drain(index..=index + 1);
     Ok(Some(value))
@@ -102,7 +114,10 @@ pub fn ensure_no_mixed(
 
 pub fn ensure_no_unknown_options(args: &[String]) -> AppResult<()> {
     if let Some(unknown) = args.iter().find(|item| item.starts_with("--")) {
-        return Err(AppError::new(format!("Unsupported parameters: {}", unknown)));
+        return Err(AppError::new(format!(
+            "Unsupported parameters: {}",
+            unknown
+        )));
     }
     Ok(())
 }
@@ -159,7 +174,10 @@ pub fn parse_execute_args(argv: Vec<String>) -> AppResult<ExecuteArgs> {
         ));
     }
     let timeout_ms = match timeout_value {
-        Some(value) => normalize_positive_u64(&value, "timeout must be a positive integer value in milliseconds")?,
+        Some(value) => normalize_positive_u64(
+            &value,
+            "timeout must be a positive integer value in milliseconds",
+        )?,
         None => 30000,
     };
     Ok(ExecuteArgs {
@@ -187,10 +205,16 @@ pub fn take_bool_flag_pair(
         .filter(|item| item.as_str() == false_name)
         .count();
     if true_count > 1 {
-        return Err(AppError::new(format!("Parameter duplicate declaration: {}", true_name)));
+        return Err(AppError::new(format!(
+            "Parameter duplicate declaration: {}",
+            true_name
+        )));
     }
     if false_count > 1 {
-        return Err(AppError::new(format!("Parameter duplicate declaration: {}", false_name)));
+        return Err(AppError::new(format!(
+            "Parameter duplicate declaration: {}",
+            false_name
+        )));
     }
     if true_count == 1 && false_count == 1 {
         return Err(AppError::new(format!(
@@ -245,13 +269,19 @@ pub fn parse_transfer_args(argv: Vec<String>, mode: &str) -> AppResult<TransferA
     ensure_no_unknown_options(&args)?;
     ensure_no_extra_positionals(&args)?;
     let Some(connection_name) = connection_name else {
-        return Err(AppError::new("Required parameters are missing. Use--help to view instructions"));
+        return Err(AppError::new(
+            "Required parameters are missing. Use--help to view instructions",
+        ));
     };
     let Some(local_path) = local_path else {
-        return Err(AppError::new("Required parameters are missing. Use--help to view instructions"));
+        return Err(AppError::new(
+            "Required parameters are missing. Use--help to view instructions",
+        ));
     };
     let Some(remote_path) = remote_path else {
-        return Err(AppError::new("Required parameters are missing. Use--help to view instructions"));
+        return Err(AppError::new(
+            "Required parameters are missing. Use--help to view instructions",
+        ));
     };
     Ok(TransferArgs {
         global,
@@ -268,10 +298,8 @@ pub fn resolve_execute_command(
     let Some(command_file) = parsed.command_file.as_ref() else {
         return Ok(parsed.command.clone());
     };
-    let path = crate::utils::path_absolute_from(
-        std::path::Path::new(command_file),
-        &env::current_dir()?,
-    )?;
+    let path =
+        crate::utils::path_absolute_from(std::path::Path::new(command_file), &env::current_dir()?)?;
     std::fs::read_to_string(&path).map_err(|error| {
         AppError::new(format!(
             "Failed to read command-file: {}, {}",

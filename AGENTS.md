@@ -2,7 +2,7 @@
 
 ## Architecture
 
-Single-crate Rust binary (`ssh-wrapper`, v0.4.0). All source lives in `src/`.
+Single-crate Rust binary (`ssh-wrapper`, v0.5.0). All source lives in `src/`.
 
 | Module | Role |
 |---|---|
@@ -15,7 +15,10 @@ Single-crate Rust binary (`ssh-wrapper`, v0.4.0). All source lives in `src/`.
 | `transfer.rs` | Upload/download (file + recursive directory) with resume support |
 | `shell.rs` | Interactive remote shell (`shell` subcommand, unix only) |
 | `forward.rs` | Local port forwarding (`forward -L`, direct connection) |
-| `utils.rs` | Path helpers, timeouts, file locking, `ConfigSnapshot` |
+| `manifest.rs` | Sync manifest, glob filtering, local scan, git change set, manifest diff |
+| `bundle.rs` | tar package build/deploy, archive safety scan, overlay/swap, BUILD_INFO |
+| `sync.rs` | `sync` subcommand, profile config, incremental/artifact/status orchestration |
+| `utils.rs` | Path helpers, timeouts, file locking, quoting, `ConfigSnapshot` |
 | `error.rs` | `AppError` newtype + `AppResult<T>` alias |
 
 ## Key Gotchas
@@ -37,7 +40,19 @@ Single-crate Rust binary (`ssh-wrapper`, v0.4.0). All source lives in `src/`.
 - **Async runtime**: `tokio` runtime is created per-call via `utils::run_with_timeout` for blocking callers. The daemon runs its own async context. tokio features include `macros`, `io-std`, and `signal` (needed by `shell.rs`).
 - **Daemon retry sentinel**: `daemon.rs` matches the literal error string `"Daemon connection closed unexpectedly"` (produced by `read_daemon_response` on EOF) to decide whether to retry a request against a freshly spawned daemon. Keep both occurrences identical if you change it.
 - **No `Cargo.lock` committed**: It's in `.gitignore`. Dependencies are pinned in `Cargo.toml` instead.
-- **Design docs**: Feature designs live in `docs/plan/` (`ssh-enhancement-plan.md` covers the v0.4.0 work).
+- **Design docs**: Feature designs live in `docs/plan/` (`ssh-enhancement-plan.md` covers v0.4.0 work, `project-sync-plan.md` covers the v0.5.0 sync layer).
+- **Project sync profiles**: `sync` reads `<config dir>/sync.json` (override with `--sync-config`), not `config.json`. Profiles reference a connection by name and never store credentials. See `example.sync.json` and `docs/plan/project-sync-plan.md`.
+- **`sync` never uses the daemon**: like `shell`/`forward`, it opens a dedicated connection because bundles are long-running and must not share pool TTL/timeouts.
+- **Remote quoting**: use `utils::shell_single_quote` for any user-controlled value interpolated into a remote command. `shell_json_quote` was removed because JSON double quotes still allow `$()`/backtick expansion in the remote shell. Use `shell_remote_path` for `~/` paths (single quotes suppress tilde expansion) and `sftp_path` for SFTP calls (`~/x` becomes `x`, which SFTP resolves against the login home).
+- **`allowedLocalPaths` is enforced** in `upload`/`download` (direct and daemon paths) and in `sync` via `ensure_local_path_allowed`. Empty list means unrestricted.
+- **bundle strategies**: `overlay` extracts in place (keeps `target/` warm caches), `swap` builds a new tree then renames root to `root.prev` (board-style rebuild). `preserve` paths are copied from the old tree before the swap; when `preserve` is non-empty the post-swap check is `count >= expected` and size verification is skipped.
+- **bundle ref**: `worktree` (default) packs the working tree with tar excludes; `HEAD`/any git ref uses `git archive` so untracked build artifacts never enter the package. Tar excludes are not applied in ref mode because the ref only contains tracked files.
+- **Non-git bundles**: the package `sha` falls back to a 12-char hash of the generated tar contents, so package names remain unique.
+- **Archive safety**: remote `tar -tf` output is validated before extraction; absolute paths, `..`, and `-`-prefixed entries are rejected.
+- **incremental delete modes**: `none` (default), `tracked` (only git-recorded deletions), `mirror` (remote matches local; requires `--allow-delete` and skips `preserve` paths).
+- **sync manifest**: `.ssh-wrapper-sync.json` lives at the remote root and is excluded from scans/bundles. It drives `incremental` manifest baselines and `status`.
+- **Legacy aliases**: `sshls`/`sshx`/`sshupload`/`sshdownload` are now registered in `main.rs` dispatch, matching the help text.
+- **sync verification gaps**: `verify.sample` is reported but per-file hash sampling and rsync for >2 GiB packages are deferred; `verify.mode` supports `none`/`count`/`count+size`.
 
 ## Maintenance
 

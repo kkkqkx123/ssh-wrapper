@@ -57,6 +57,7 @@ pub struct Connection {
     pub jump_host: Option<String>,
     pub pty: Option<bool>,
     pub keepalive_interval_secs: Option<u64>,
+    pub allowed_local_paths: Vec<String>,
     pub command_whitelist: Vec<PatternRule>,
     pub command_blacklist: Vec<PatternRule>,
 }
@@ -133,6 +134,7 @@ impl MigrationLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
         crate::utils::lock_file_exclusive(&file)?;
         Ok(Self { file })
@@ -242,21 +244,11 @@ pub fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connecti
     let name = entry
         .name
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            AppError::new(format!(
-                "Connection entry {} is missing name",
-                index + 1
-            ))
-        })?;
+        .ok_or_else(|| AppError::new(format!("Connection entry {} is missing name", index + 1)))?;
     let host = entry
         .host
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            AppError::new(format!(
-                "Connection entry {} is missing host",
-                index + 1
-            ))
-        })?;
+        .ok_or_else(|| AppError::new(format!("Connection entry {} is missing host", index + 1)))?;
     let username = entry
         .username
         .filter(|value| !value.trim().is_empty())
@@ -341,7 +333,8 @@ pub fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connecti
             index + 1
         )));
     }
-    let _ = ensure_string_array(entry.allowed_local_paths, "allowedLocalPaths", index)?;
+    let allowed_local_paths =
+        ensure_string_array(entry.allowed_local_paths, "allowedLocalPaths", index)?;
     Ok(Connection {
         name,
         host,
@@ -355,6 +348,7 @@ pub fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connecti
         jump_host: entry.jump_host,
         pty: entry.pty,
         keepalive_interval_secs: entry.keepalive_interval_secs,
+        allowed_local_paths,
         command_whitelist: ensure_regex_array(entry.command_whitelist, "commandWhitelist", index)?,
         command_blacklist: ensure_regex_array(entry.command_blacklist, "commandBlacklist", index)?,
     })
@@ -362,8 +356,12 @@ pub fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connecti
 
 pub fn load_config(config_path: &Path) -> AppResult<Vec<Connection>> {
     let raw = fs::read_to_string(config_path)?;
-    let parsed: Vec<RawConnection> = serde_json::from_str(&raw)
-        .map_err(|error| AppError::new(format!("Failed to parse config as a connection array: {}", error)))?;
+    let parsed: Vec<RawConnection> = serde_json::from_str(&raw).map_err(|error| {
+        AppError::new(format!(
+            "Failed to parse config as a connection array: {}",
+            error
+        ))
+    })?;
     if parsed.is_empty() {
         return Err(AppError::new("Config contains no connections"));
     }
@@ -462,7 +460,9 @@ pub fn parse_socks_proxy(proxy: &str) -> AppResult<SocksProxy> {
     let username = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
     let password = parsed.password().map(ToString::to_string);
     if username.is_some() != password.is_some() {
-        return Err(AppError::new("socksProxy username and password must be provided together"));
+        return Err(AppError::new(
+            "socksProxy username and password must be provided together",
+        ));
     }
     Ok(SocksProxy {
         host,
@@ -600,8 +600,12 @@ pub fn decrypt_password(config_path: &Path, password_ref: &str) -> AppResult<Str
     let plaintext = ChaCha20Poly1305::new(Key::from_slice(&key))
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
         .map_err(|_| AppError::new(format!("Failed to decrypt password for {}", password_ref)))?;
-    String::from_utf8(plaintext)
-        .map_err(|error| AppError::new(format!("Failed to convert decrypted password to UTF-8: {}", error)))
+    String::from_utf8(plaintext).map_err(|error| {
+        AppError::new(format!(
+            "Failed to convert decrypted password to UTF-8: {}",
+            error
+        ))
+    })
 }
 
 pub fn resolve_password_ref_for_connection(
@@ -639,13 +643,17 @@ fn migrate_plain_password_for_connection(
 ) -> AppResult<bool> {
     let _lock = MigrationLock::acquire(config_path)?;
     let raw = fs::read_to_string(config_path)?;
-    let mut values: Vec<serde_json::Value> = serde_json::from_str(&raw)
-        .map_err(|error| AppError::new(format!("Failed to parse config as a connection array: {}", error)))?;
+    let mut values: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|error| {
+        AppError::new(format!(
+            "Failed to parse config as a connection array: {}",
+            error
+        ))
+    })?;
     let mut migrated = false;
     for (index, value) in values.iter_mut().enumerate() {
-        let object = value.as_object_mut().ok_or_else(|| {
-            AppError::new(format!("Config entry {} is not an object", index + 1))
-        })?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| AppError::new(format!("Config entry {} is not an object", index + 1)))?;
         let name = object
             .get("name")
             .and_then(|item| item.as_str())
@@ -798,5 +806,18 @@ mod tests {
         let proxy = parse_socks_proxy("127.0.0.1:1080").unwrap();
         assert_eq!(proxy.host, "127.0.0.1");
         assert_eq!(proxy.port, 1080);
+    }
+
+    #[test]
+    fn allowed_local_paths_are_preserved() {
+        let connection = normalize_entry(
+            serde_json::from_str(
+                r#"{"name":"a","host":"127.0.0.1","username":"root","password":"p","allowedLocalPaths":["./tmp","./dist"]}"#,
+            )
+            .unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(connection.allowed_local_paths, vec!["./tmp", "./dist"]);
     }
 }

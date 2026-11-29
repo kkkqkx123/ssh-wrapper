@@ -1,25 +1,22 @@
-use crate::config::{
-    find_connection, load_config, Connection, ExecuteArgs, TransferArgs,
-};
+use crate::config::{find_connection, load_config, Connection, ExecuteArgs, TransferArgs};
 use crate::error::{AppError, AppResult};
 use crate::ssh::{connect_russh, execute_remote_command_with_session_async, RusshClient};
 use crate::transfer::{download_file_with_session_async, upload_file_with_session_async};
 #[cfg(windows)]
 use crate::utils::home_dir;
 use crate::utils::{
-    block_with_timeout, canonical_or_absolute, lock_file_exclusive,
-    path_absolute, path_absolute_from, resolve_pty, shell_json_quote, unlock_file,
-    ConfigSnapshot,
+    block_with_timeout, canonical_or_absolute, lock_file_exclusive, path_absolute,
+    path_absolute_from, resolve_pty, shell_single_quote, unlock_file, ConfigSnapshot,
 };
 use russh::Disconnect;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -70,8 +67,9 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(config_path: &Path) -> AppResult<Self> {
         Ok(Self {
-            runtime: tokio::runtime::Runtime::new()
-                .map_err(|error| AppError::new(format!("Failed to create tokio runtime: {}", error)))?,
+            runtime: tokio::runtime::Runtime::new().map_err(|error| {
+                AppError::new(format!("Failed to create tokio runtime: {}", error))
+            })?,
             config_snapshot: ConfigSnapshot::read(config_path)?,
             configs: load_config(config_path)?,
             connections: HashMap::new(),
@@ -160,11 +158,9 @@ fn request_daemon(config_path: &Path, request: &serde_json::Value) -> AppResult<
 
 fn validate_daemon_response(response: DaemonResponse) -> AppResult<DaemonResponse> {
     if !response.ok {
-        return Err(AppError::new(
-            response
-                .message
-                .unwrap_or_else(|| "Daemon returned an empty response".to_string()),
-        ));
+        return Err(AppError::new(response.message.unwrap_or_else(|| {
+            "Daemon returned an empty response".to_string()
+        })));
     }
     Ok(response)
 }
@@ -184,6 +180,7 @@ impl DaemonStartLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(lock_path)?;
         lock_file_exclusive(&file)?;
         Ok(Self { file })
@@ -369,7 +366,10 @@ pub fn unlink_socket_path(socket_path: &Path) -> AppResult<()> {
 }
 
 #[cfg(unix)]
-pub fn connect_socket(socket_path: &Path, timeout_ms: u64) -> AppResult<std::os::unix::net::UnixStream> {
+pub fn connect_socket(
+    socket_path: &Path,
+    timeout_ms: u64,
+) -> AppResult<std::os::unix::net::UnixStream> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
     let timeout = Some(Duration::from_millis(timeout_ms));
     stream.set_read_timeout(timeout)?;
@@ -557,8 +557,10 @@ fn parse_daemon_args(argv: Vec<String>) -> AppResult<(PathBuf, PathBuf)> {
             _ => {}
         }
     }
-    let socket_path = socket_path.ok_or_else(|| AppError::new("Missing --socket argument for daemon"))?;
-    let config_path = config_path.ok_or_else(|| AppError::new("Missing --config argument for daemon"))?;
+    let socket_path =
+        socket_path.ok_or_else(|| AppError::new("Missing --socket argument for daemon"))?;
+    let config_path =
+        config_path.ok_or_else(|| AppError::new("Missing --config argument for daemon"))?;
     Ok((socket_path, config_path))
 }
 
@@ -584,8 +586,11 @@ fn expire_connections(connections: &mut HashMap<String, PoolEntry>) {
     let expired: Vec<String> = connections
         .iter()
         .filter_map(|(key, entry)| {
-            (entry.last_used_at.elapsed() >= Duration::from_millis(entry.ttl_ms))
-                .then(|| key.clone())
+            if entry.last_used_at.elapsed() >= Duration::from_millis(entry.ttl_ms) {
+                Some(key.clone())
+            } else {
+                None
+            }
         })
         .collect();
     for key in expired {
@@ -617,7 +622,9 @@ fn handle_daemon_stream<S: Read + Write>(
     let request: DaemonRequest = serde_json::from_value(raw_value)?;
     let request_config_path = path_absolute(&request.config_path)?;
     if request_config_path != bound_config_path {
-        return Err(AppError::new("Request config path does not match the daemon config path"));
+        return Err(AppError::new(
+            "Request config path does not match the daemon config path",
+        ));
     }
     let ttl_ms = request.cache_ttl_ms.unwrap_or(DEFAULT_CACHE_TTL_MS);
     if ttl_ms == 0 {
@@ -673,7 +680,7 @@ fn handle_daemon_stream<S: Read + Write>(
                 .ok_or_else(|| AppError::new("Missing command in execute request"))?;
             let remote_command = match request.directory {
                 Some(directory) => {
-                    format!("cd -- {} && {}", shell_json_quote(&directory)?, command)
+                    format!("cd -- {} && {}", shell_single_quote(&directory), command)
                 }
                 None => command,
             };
@@ -714,7 +721,10 @@ fn handle_daemon_stream<S: Read + Write>(
                             ),
                         )
                         .map_err(|retry_error| {
-                            AppError::new(format!("Command failed after reconnect: {}; original error: {}", error, retry_error))
+                            AppError::new(format!(
+                                "Command failed after reconnect: {}; original error: {}",
+                                error, retry_error
+                            ))
                         })?;
                     entry.session = session;
                     stdout
@@ -734,14 +744,13 @@ fn handle_daemon_stream<S: Read + Write>(
                 .remote_path
                 .ok_or_else(|| AppError::new("Missing remotePath in upload request"))?;
             let local_path = path_absolute_from(Path::new(&local), &request.cwd)?;
-            if let Err(error) = state.runtime.block_on(upload_file_with_session_async(
+            crate::utils::ensure_local_path_allowed(&connection, &local_path)?;
+            state.runtime.block_on(upload_file_with_session_async(
                 &entry.session,
                 &connection,
                 &local_path,
                 &remote,
-            )) {
-                return Err(error);
-            }
+            ))?;
             DaemonResponse {
                 ok: true,
                 message: None,
@@ -756,15 +765,14 @@ fn handle_daemon_stream<S: Read + Write>(
                 .remote_path
                 .ok_or_else(|| AppError::new("Missing remotePath in download request"))?;
             let local_path = path_absolute_from(Path::new(&local), &request.cwd)?;
+            crate::utils::ensure_local_path_allowed(&connection, &local_path)?;
             if let Some(parent) = local_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if let Err(error) = state.run_with_timeout(
+            state.run_with_timeout(
                 request.timeout.unwrap_or(30000),
                 download_file_with_session_async(&entry.session, &connection, &remote, &local_path),
-            ) {
-                return Err(error);
-            }
+            )?;
             DaemonResponse {
                 ok: true,
                 message: None,
