@@ -309,6 +309,138 @@ pub fn resolve_execute_command(
     })
 }
 
+#[derive(Debug)]
+pub enum ToolAction {
+    List,
+    Run { tool: String },
+}
+
+#[derive(Debug)]
+pub struct ToolCli {
+    pub global: GlobalArgs,
+    pub action: ToolAction,
+    pub connection_name: Option<String>,
+    pub args_json: Option<String>,
+    pub json: bool,
+    pub dry_run: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
+    let mut config_path = default_config_path();
+    let mut help = false;
+    let mut version = false;
+    let mut no_cache = false;
+    let mut insecure_skip_host_key = false;
+    let mut json = false;
+    let mut dry_run = false;
+    let mut timeout_ms = None;
+    let mut connection_name = None;
+    let mut args_json = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut iter = argv.into_iter();
+    while let Some(current) = iter.next() {
+        match current.as_str() {
+            "--help" | "-h" => help = true,
+            "--version" | "-v" => version = true,
+            "--json" => json = true,
+            "--no-cache" => no_cache = true,
+            "--insecure-skip-host-key" => insecure_skip_host_key = true,
+            "--dry-run" => dry_run = true,
+            "--config" => {
+                config_path = std::path::PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| AppError::new("--config is missing path"))?,
+                );
+            }
+            "--conn" | "--connection" | "-c" => {
+                connection_name = Some(
+                    iter.next()
+                        .ok_or_else(|| AppError::new("--conn is missing value"))?,
+                );
+            }
+            "--args" => {
+                args_json = Some(
+                    iter.next()
+                        .ok_or_else(|| AppError::new("--args is missing JSON value"))?,
+                );
+            }
+            "--timeout" | "-t" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| AppError::new("--timeout is missing value"))?;
+                timeout_ms = Some(normalize_positive_u64(
+                    &value,
+                    "timeout must be a positive integer value in milliseconds",
+                )?);
+            }
+            other if other.starts_with("--") => {
+                return Err(AppError::new(format!("Unsupported parameters: {other}")));
+            }
+            other => positionals.push(other.to_string()),
+        }
+    }
+
+    let global = GlobalArgs {
+        config_path,
+        help,
+        version,
+        no_cache,
+        insecure_skip_host_key,
+        cache_ttl_ms: None,
+        args: Vec::new(),
+    };
+
+    if help || version {
+        return Ok(ToolCli {
+            global,
+            action: ToolAction::List,
+            connection_name,
+            args_json,
+            json,
+            dry_run,
+            timeout_ms,
+        });
+    }
+
+    let action = match positionals.first().map(String::as_str) {
+        Some("list") => ToolAction::List,
+        Some("run") => {
+            let tool = positionals.get(1).cloned().ok_or_else(|| {
+                AppError::new("tool run requires a tool name: `tool run <tool> --conn <name> --args <json>`")
+            })?;
+            if positionals.len() > 2 {
+                return Err(AppError::new(format!(
+                    "There are redundant location parameters: {}",
+                    positionals[2..].join(" ")
+                )));
+            }
+            ToolAction::Run { tool }
+        }
+        Some(other) => {
+            return Err(AppError::new(format!(
+                "Unknown tool action: {other}. Use `tool list` or `tool run <tool>`"
+            )))
+        }
+        None => {
+            return Err(AppError::new(
+                "tool requires an action: `tool list` or `tool run <tool>`",
+            ))
+        }
+    };
+
+    Ok(ToolCli {
+        global,
+        action,
+        connection_name,
+        args_json,
+        json,
+        dry_run,
+        timeout_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +537,39 @@ mod tests {
         let command = resolve_execute_command(&[connection], &parsed).unwrap();
         env::set_current_dir(original_dir).unwrap();
         assert_eq!(command, "echo start\necho end\n");
+    }
+
+    #[test]
+    fn parse_tool_list_sets_json_flag() {
+        let cli = parse_tool_args(vec!["list".into(), "--json".into()]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.action, ToolAction::List));
+    }
+
+    #[test]
+    fn parse_tool_run_collects_tool_connection_and_args() {
+        let cli = parse_tool_args(vec![
+            "run".into(),
+            "exec".into(),
+            "--conn".into(),
+            "box".into(),
+            "--args".into(),
+            "{\"command\":\"ls\"}".into(),
+            "--json".into(),
+            "--dry-run".into(),
+        ])
+        .unwrap();
+        assert_eq!(cli.connection_name.as_deref(), Some("box"));
+        assert!(cli.json && cli.dry_run);
+        assert_eq!(cli.args_json.as_deref(), Some("{\"command\":\"ls\"}"));
+        match cli.action {
+            ToolAction::Run { tool } => assert_eq!(tool, "exec"),
+            _ => panic!("expected run action"),
+        }
+    }
+
+    #[test]
+    fn parse_tool_rejects_unknown_action() {
+        assert!(parse_tool_args(vec!["bogus".into()]).is_err());
     }
 }

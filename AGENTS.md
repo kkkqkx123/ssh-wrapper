@@ -40,7 +40,7 @@ Single-crate Rust binary (`ssh-wrapper`, v0.5.0). All source lives in `src/`.
 - **Async runtime**: `tokio` runtime is created per-call via `utils::run_with_timeout` for blocking callers. The daemon runs its own async context. tokio features include `macros`, `io-std`, and `signal` (needed by `shell.rs`).
 - **Daemon retry sentinel**: `daemon.rs` matches the literal error string `"Daemon connection closed unexpectedly"` (produced by `read_daemon_response` on EOF) to decide whether to retry a request against a freshly spawned daemon. Keep both occurrences identical if you change it.
 - **No `Cargo.lock` committed**: It's in `.gitignore`. Dependencies are pinned in `Cargo.toml` instead.
-- **Design docs**: Feature designs live in `docs/plan/` (`ssh-enhancement-plan.md` covers v0.4.0 work, `project-sync-plan.md` covers the v0.5.0 sync layer).
+- **Design docs**: Feature designs live in `docs/plan/` (`ssh-enhancement-plan.md` covers v0.4.0 work, `project-sync-plan.md` covers the v0.5.0 sync layer, `sync-issues-and-fixes.md` is the merged sync fix review, `sync-concurrency-lock-design.md` is the next-phase concurrency/locking design).
 - **Project sync profiles**: `sync` reads `<config dir>/sync.json` (override with `--sync-config`), not `config.json`. Profiles reference a connection by name and never store credentials. See `example.sync.json` and `docs/plan/project-sync-plan.md`.
 - **`sync` never uses the daemon**: like `shell`/`forward`, it opens a dedicated connection because bundles are long-running and must not share pool TTL/timeouts.
 - **Remote quoting**: use `utils::shell_single_quote` for any user-controlled value interpolated into a remote command. `shell_json_quote` was removed because JSON double quotes still allow `$()`/backtick expansion in the remote shell. Use `shell_remote_path` for `~/` paths (single quotes suppress tilde expansion) and `sftp_path` for SFTP calls (`~/x` becomes `x`, which SFTP resolves against the login home).
@@ -61,7 +61,7 @@ Single-crate Rust binary (`ssh-wrapper`, v0.5.0). All source lives in `src/`.
 - **SyncSummary.changed**: machine-readable "did anything change" flag (`--json`); incremental reports `changed=false` on an empty change set, `status` reports whether the diff is empty. `--if-changed` is the CI-friendly spelling.
 - **sync CLI accepts `--opt=value`**: `parse_sync_args` splits `--opt=value` before parsing, so values starting with `-`/`--` have an escape hatch; `take_value` still rejects bare `--`-prefixed values to avoid swallowing flags.
 - **swap failure cleanup**: if the remote extraction script fails, `deploy` removes the half-extracted `.ssh-wrapper-new.<sha>` staging dir before returning the error.
-- **no concurrent sync per profile**: remote manifests are written without locking; never run two syncs for the same profile at the same time.
+- **no concurrent sync per profile**: remote manifests are written without locking; never run two syncs for the same profile at the same time. Known concrete gaps (AI-agent parallelism / stale processes): `write_remote_manifest` uses a fixed `<manifest>.tmp` name, and `read_remote_file_set` does not exclude `*.part`/`*.part.meta` (mirror can kill an in-flight upload). `utils::lock_file_exclusive` is a **no-op on Windows**, so `MigrationLock`/`DaemonStartLock` only protect unix. See `docs/plan/sync-concurrency-lock-design.md` for the staged fix.
 
 ## Maintenance
 

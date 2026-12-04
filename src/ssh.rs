@@ -339,12 +339,33 @@ async fn authenticate_russh(
 
 // --- command execution ---
 
-pub async fn execute_remote_command_with_session_async(
+/// Structured result of a remote command execution. Unlike the legacy
+/// `String` return, stdout/stderr/exit_code stay separated so callers can
+/// branch on the code instead of parsing prose.
+#[derive(Debug, Clone)]
+pub struct ExecOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub output_path: Option<String>,
+}
+
+/// Structured exec primitive: separates stdout/stderr/exit_code and bounds
+/// retained output. `max_output_bytes == 0` keeps everything; when the bound
+/// is hit the retained prefix is truncated and `truncated` is set. This is the
+/// building block the tool layer uses; the legacy string-returning functions
+/// below wrap it to preserve their exact prior behavior.
+pub async fn exec_capture(
     session: &client::Handle<RusshClient>,
     connection: &Connection,
     remote_command: &str,
     pty: bool,
-) -> AppResult<String> {
+    max_output_bytes: usize,
+) -> AppResult<ExecOutcome> {
+    let started = std::time::Instant::now();
     let mut channel = session.channel_open_session().await.map_err(|error| {
         AppError::new(format!(
             "Failed to open session channel on {}: {}",
@@ -372,29 +393,56 @@ pub async fn execute_remote_command_with_session_async(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut exit_status = None;
+    let mut truncated = false;
+
+    let keep = |buffer: &mut Vec<u8>, data: &[u8], truncated: &mut bool| {
+        if max_output_bytes == 0 || buffer.len() + data.len() <= max_output_bytes {
+            buffer.extend_from_slice(data);
+        } else {
+            let remaining = max_output_bytes.saturating_sub(buffer.len());
+            buffer.extend_from_slice(&data[..remaining.min(data.len())]);
+            *truncated = true;
+        }
+    };
+
     while let Some(msg) = channel.wait().await {
         match msg {
-            ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-            ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+            ChannelMsg::Data { data } => keep(&mut stdout, &data, &mut truncated),
+            ChannelMsg::ExtendedData { data, .. } => keep(&mut stderr, &data, &mut truncated),
             ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
             _ => {}
         }
     }
-    let stdout = String::from_utf8_lossy(&stdout).trim_end().to_string();
-    let stderr = String::from_utf8_lossy(&stderr).trim_end().to_string();
-    let code = exit_status.unwrap_or(0);
-    if code != 0 {
+    Ok(ExecOutcome {
+        exit_code: exit_status.unwrap_or(0) as i32,
+        stdout: String::from_utf8_lossy(&stdout).trim_end().to_string(),
+        stderr: String::from_utf8_lossy(&stderr).trim_end().to_string(),
+        timed_out: false,
+        truncated,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output_path: None,
+    })
+}
+
+pub async fn execute_remote_command_with_session_async(
+    session: &client::Handle<RusshClient>,
+    connection: &Connection,
+    remote_command: &str,
+    pty: bool,
+) -> AppResult<String> {
+    let outcome = exec_capture(session, connection, remote_command, pty, 0).await?;
+    if outcome.exit_code != 0 {
         let mut parts = Vec::new();
-        if !stdout.is_empty() {
-            parts.push(stdout);
+        if !outcome.stdout.is_empty() {
+            parts.push(outcome.stdout);
         }
-        if !stderr.is_empty() {
-            parts.push(format!("[stderr]\n{}", stderr));
+        if !outcome.stderr.is_empty() {
+            parts.push(format!("[stderr]\n{}", outcome.stderr));
         }
-        parts.push(format!("[exit code] {}", code));
+        parts.push(format!("[exit code] {}", outcome.exit_code));
         return Err(AppError::new(parts.join("\n")));
     }
-    Ok(stdout)
+    Ok(outcome.stdout)
 }
 
 pub async fn execute_remote_command_async(

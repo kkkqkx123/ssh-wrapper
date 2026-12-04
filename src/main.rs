@@ -9,6 +9,7 @@ mod manifest;
 mod shell;
 mod ssh;
 mod sync;
+mod tool;
 mod transfer;
 mod utils;
 
@@ -39,6 +40,7 @@ Commands:
   shell                    Open an interactive remote shell session
   forward                  Local port forwarding (-L) to a remote host
   sync                     Project-level bundle/incremental/artifact sync
+  tool                     Agent-callable remote tools (list / run, JSON output)
   stop-daemon              Stop the background daemon bound to the config
   help [command]           Show help for a command
   version                  Show version
@@ -49,7 +51,7 @@ Global options:
   --no-cache               Bypass the daemon; open a fresh SSH connection per request
   --cache-ttl <ms>         Daemon connection pool TTL in milliseconds (default: 180000)
   --insecure-skip-host-key Skip host key verification (INSECURE, debugging only)
-  --json                   Reserved for JSON output mode
+  --json                   Emit structured JSON output (used by the tool subcommand)
   -h, --help               Show help
   -v, --version            Show version
 
@@ -255,6 +257,48 @@ Examples:
   ssh-wrapper forward -L 8080:internal-service:80 myserver
 ";
 
+const HELP_TOOL: &str = "\
+ssh-wrapper tool - Agent-callable remote tools over SSH (structured JSON).
+
+Usage:
+  ssh-wrapper tool list [--json]
+  ssh-wrapper tool run <tool> --conn <name> --args '<json-object>' [--json] [--dry-run]
+                            [--timeout <ms>] [--config <path>] [--no-cache]
+
+Actions:
+  list                     List built-in tools and their JSON input schema
+  run <tool>               Execute one tool on the remote host
+
+Options:
+  --conn, --connection -c  Connection name (required for run)
+  --args <json>            JSON object of tool arguments (required for run)
+  --json                   Emit structured JSON instead of human-readable text
+  --dry-run                Validate tool + arguments without executing
+  -t, --timeout <ms>       Overall timeout in milliseconds (default 30000)
+
+Tools (see `tool list --json` for full schemas):
+  exec        Run a shell command (execute)
+  read_file   Read a remote file (read_only)
+  write_file  Write text to a remote file (write)
+  list_dir    List a remote directory (read_only)
+  stat        Show metadata for a remote path (read_only)
+  remove      Remove a remote file/directory (write)
+  grep        Search remote files with grep -rn (read_only)
+  glob        Find remote files by name (read_only)
+
+Contract:
+  `tool run` exits 0 whenever the invocation itself succeeds, even if the tool
+  fails; success/failure is reported in the JSON `success` field. The JSON shape
+  is a ToolResult: {success, tool, exitCode, stdout, stderr, data, error,
+  durationMs, truncated, retryCount}.
+
+Examples:
+  ssh-wrapper tool list --json
+  ssh-wrapper tool run exec --conn myserver --args '{\"command\":\"uptime\"}' --json
+  ssh-wrapper tool run read_file --conn myserver --args '{\"path\":\"~/.bashrc\"}' --json
+  ssh-wrapper tool run exec --conn myserver --args '{\"command\":\"ls\"}' --dry-run
+";
+
 fn main() {
     if let Err(error) = run(env::args().skip(1).collect()) {
         eprintln!("{}", error);
@@ -279,6 +323,7 @@ fn run(argv: Vec<String>) -> AppResult<()> {
         "shell" => run_shell(args.to_vec()),
         "forward" => run_forward(args.to_vec()),
         "sync" => run_sync(args.to_vec()),
+        "tool" => run_tool(args.to_vec()),
         "stop-daemon" => run_stop_daemon(args.to_vec()),
         "__daemon" => run_daemon(args.to_vec()),
         _ => Err(AppError::new(format!(
@@ -303,6 +348,7 @@ fn print_help(name: &str) -> AppResult<()> {
         "shell" => HELP_SHELL,
         "forward" => HELP_FORWARD,
         "sync" => sync::HELP_SYNC,
+        "tool" => HELP_TOOL,
         "stop-daemon" => HELP_STOP_DAEMON,
         _ => {
             return Err(AppError::new(format!(
@@ -413,6 +459,17 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
         println!("{}", result);
     }
     Ok(())
+}
+
+fn run_tool(argv: Vec<String>) -> AppResult<()> {
+    let cli = args::parse_tool_args(argv)?;
+    if cli.global.help {
+        return print_help("tool");
+    }
+    if cli.global.version {
+        return print_version();
+    }
+    tool::cli::run(cli)
 }
 
 fn run_upload(argv: Vec<String>) -> AppResult<()> {

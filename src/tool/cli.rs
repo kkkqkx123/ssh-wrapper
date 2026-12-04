@@ -1,0 +1,120 @@
+use serde_json::Value;
+
+use crate::args::{ToolAction, ToolCli};
+use crate::config::{find_connection, load_config_for_connection, prepare_connection_config};
+use crate::error::{AppError, AppResult};
+use crate::known_hosts::HostKeyContext;
+use crate::tool::context::{ToolContext, DEFAULT_TOOL_TIMEOUT_MS};
+use crate::tool::definition::tool_definitions;
+use crate::tool::error::{ErrorCode, ToolError};
+use crate::tool::executor::execute_tool;
+use crate::tool::result::ToolResult;
+use crate::utils;
+
+/// Entry point for the `tool` subcommand. See HELP_TOOL in main.rs.
+pub fn run(cli: ToolCli) -> AppResult<()> {
+    match &cli.action {
+        ToolAction::List => list_tools(cli.json),
+        ToolAction::Run { tool } => run_tool(&cli, tool),
+    }
+}
+
+fn list_tools(json: bool) -> AppResult<()> {
+    let definitions = tool_definitions();
+    if json {
+        let items: Vec<Value> = definitions.iter().map(|def| def.to_list_json()).collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else {
+        println!("{:<12} {:<10} DESCRIPTION", "NAME", "RISK");
+        for def in &definitions {
+            println!(
+                "{:<12} {:<10} {}",
+                def.name,
+                def.risk_level.as_str(),
+                def.description
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
+    let connection_name = cli
+        .connection_name
+        .clone()
+        .ok_or_else(|| AppError::new("--conn <connectionName> is required for `tool run`"))?;
+
+    let args_value: Value = match &cli.args_json {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|error| AppError::new(format!("--args is not valid JSON: {error}")))?,
+        None => Value::Object(serde_json::Map::new()),
+    };
+    if !args_value.is_object() {
+        return Err(AppError::new("--args must be a JSON object"));
+    }
+
+    prepare_connection_config(&cli.global.config_path, &connection_name)?;
+    let configs = load_config_for_connection(&cli.global.config_path, &connection_name)?;
+    let connection = find_connection(&configs, &connection_name)?;
+
+    let mut timeout_ms = cli.timeout_ms.unwrap_or(DEFAULT_TOOL_TIMEOUT_MS);
+    if let Some(value) = args_value.get("timeout_ms").and_then(Value::as_u64) {
+        if value > 0 {
+            timeout_ms = value;
+        }
+    }
+
+    let context = ToolContext::new(connection_name.clone())
+        .with_dry_run(cli.dry_run)
+        .with_timeout_ms(timeout_ms);
+    let host_key = HostKeyContext::for_connection(
+        &cli.global.config_path,
+        connection,
+        cli.global.insecure_skip_host_key,
+    )?;
+
+    let outcome = utils::run_with_timeout(timeout_ms, async {
+        Ok::<ToolResult, AppError>(
+            execute_tool(&configs, connection, &host_key, tool, &args_value, &context).await,
+        )
+    });
+
+    let mut result = match outcome {
+        Ok(result) => result,
+        Err(error) => ToolResult::fail(tool, ToolError::new(ErrorCode::Timeout, error.to_string())),
+    };
+    result.tool = tool.to_string();
+
+    emit(&result, cli.json)
+}
+
+fn emit(result: &ToolResult, json: bool) -> AppResult<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(result)?);
+        return Ok(());
+    }
+    if !result.stdout.is_empty() {
+        println!("{}", result.stdout);
+    }
+    if result.success {
+        if result.stdout.is_empty() {
+            if let Some(data) = &result.data {
+                println!("{}", serde_json::to_string_pretty(data)?);
+            }
+        }
+        if result.truncated {
+            eprintln!("[truncated] output exceeded the size budget");
+        }
+        eprintln!("[ok] {} ({} ms)", result.tool, result.duration_ms);
+    } else {
+        if !result.stderr.is_empty() {
+            eprintln!("{}", result.stderr);
+        }
+        if let Some(error) = &result.error {
+            eprintln!("[{}] {}", error.code.as_str(), error.message);
+        } else {
+            eprintln!("[failed] {}", result.tool);
+        }
+    }
+    Ok(())
+}
