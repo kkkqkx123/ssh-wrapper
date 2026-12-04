@@ -46,7 +46,8 @@ Options:
   --all                  incremental: sync the entire tracked tree
   --ref <ref>            bundle: git ref to export (HEAD, branch, commit)
   --dry-run              Print planned operations without changing the remote host
-  --if-changed           incremental: exit successfully when nothing changed
+  --if-changed           incremental: exit 0 and report changed=false when
+                         there is nothing to sync (CI-friendly)
   --allow-delete         Required for delete=mirror
   --yes                  Do not prompt before deleting remote files
   --keep-prev            bundle swap: keep the previous tree for rollback
@@ -104,6 +105,15 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
         yes: false,
         keep_prev: false,
     };
+    let argv: Vec<String> = argv
+        .into_iter()
+        .flat_map(|arg| match arg.find('=') {
+            Some(eq) if arg.starts_with("--") && eq > 2 => {
+                vec![arg[..eq].to_string(), arg[eq + 1..].to_string()]
+            }
+            _ => vec![arg],
+        })
+        .collect();
     let mut positionals: Vec<String> = Vec::new();
     let mut iter = argv.into_iter();
     while let Some(arg) = iter.next() {
@@ -171,7 +181,12 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
 fn take_value(iter: &mut std::vec::IntoIter<String>, name: &str) -> AppResult<String> {
     iter.next()
         .filter(|value| !value.starts_with("--"))
-        .ok_or_else(|| AppError::new(format!("{} is missing a value", name)))
+        .ok_or_else(|| {
+            AppError::new(format!(
+                "{} is missing a value (use {}=VALUE if the value starts with --)",
+                name, name
+            ))
+        })
 }
 
 pub fn default_sync_config_path(config_path: &Path) -> AppResult<PathBuf> {
@@ -231,6 +246,12 @@ fn default_delete() -> String {
     "none".to_string()
 }
 
+fn validate_glob_patterns(patterns: &[String], field: &str) -> AppResult<()> {
+    manifest::GlobSet::new(patterns)
+        .map(|_| ())
+        .map_err(|error| AppError::new(format!("sync profile {}: {}", field, error)))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VerifyConfig {
@@ -286,6 +307,10 @@ impl SyncProfile {
         if self.connection.trim().is_empty() {
             return Err(AppError::new("sync profile is missing connection"));
         }
+        validate_glob_patterns(&self.include, "include")?;
+        validate_glob_patterns(&self.exclude, "exclude")?;
+        validate_glob_patterns(&self.preserve, "preserve")?;
+        validate_glob_patterns(&self.deny, "deny")?;
         if self.remote_root.trim().is_empty() || self.remote_root.trim() == "/" {
             return Err(AppError::new(
                 "sync profile remoteRoot must not be empty or '/'",
@@ -376,6 +401,7 @@ pub struct SyncSummary {
     pub bytes: u64,
     pub dry_run: bool,
     pub verified: bool,
+    pub changed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -444,7 +470,7 @@ async fn execute_async(
     host_key: &HostKeyContext,
 ) -> AppResult<SyncSummary> {
     let session = connect_russh(configs, connection, host_key).await?;
-    if cli.mode != "status" {
+    if should_run_hooks(&cli.mode, cli.dry_run) {
         run_commands(&session, connection, &profile.pre_commands).await?;
     }
     let summary = match cli.mode.as_str() {
@@ -456,13 +482,17 @@ async fn execute_async(
             return Err(AppError::new(format!("Unsupported sync mode: {}", other)));
         }
     };
-    if cli.mode != "status" && !cli.dry_run {
+    if should_run_hooks(&cli.mode, cli.dry_run) {
         run_commands(&session, connection, &profile.post_commands).await?;
     }
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "English")
         .await;
     Ok(summary)
+}
+
+fn should_run_hooks(mode: &str, dry_run: bool) -> bool {
+    mode != "status" && !dry_run
 }
 
 async fn run_commands(
@@ -574,6 +604,7 @@ async fn bundle_mode(
         bytes: report.bytes,
         dry_run: cli.dry_run,
         verified: report.verified,
+        changed: true,
         verification: Some(profile.verify.mode.clone()),
         package: Some(report),
         diff: None,
@@ -589,15 +620,11 @@ async fn incremental_mode(
     let root = local_root(profile)?;
     ensure_local_path_allowed(connection, &root)?;
     let remote_root = profile.remote_root.trim().to_string();
-    let filter = PathFilter::new(profile.include.clone(), profile.exclude.clone(), false);
+    let filter = PathFilter::new(profile.include.clone(), profile.exclude.clone(), false)?;
     let sftp = open_sftp_session(session, connection).await?;
-    let baseline = read_remote_manifest(&sftp, &remote_root).await?;
-    if profile.delete == "mirror" && baseline.is_none() {
-        return Err(AppError::new(
-            "delete=mirror requires an existing remote sync baseline; run a non-mirror incremental sync first",
-        ));
-    }
-    let previous = baseline.unwrap_or_default();
+    let previous = read_remote_manifest(&sftp, &remote_root)
+        .await?
+        .unwrap_or_default();
 
     let source = profile.source.as_deref().unwrap_or("git").to_string();
     let source = if source == "git" && !root.join(".git").exists() {
@@ -615,7 +642,26 @@ async fn incremental_mode(
     let mut puts: Vec<String>;
     let mut deletes: Vec<String>;
     let mut head: Option<String> = previous.sha.clone();
-    if source == "git" && profile.delete != "mirror" {
+    let preserve = manifest::GlobSet::new(&profile.preserve)?;
+    if profile.delete == "mirror" {
+        if !cli.allow_delete {
+            return Err(AppError::new(
+                "delete=mirror requires --allow-delete and a reviewed --dry-run first",
+            ));
+        }
+        let local = manifest::scan_local(&root, &filter, false)?;
+        let remote_files = read_remote_file_set(session, connection, &remote_root).await?;
+        deletes = mirror_deletes(&remote_files, &local, &preserve);
+        if source == "git" {
+            let changes = manifest::git_changes(&root, cli.since.as_deref(), cli.all, &filter)?;
+            head = changes.head.clone().or(head);
+            puts = changes.put;
+        } else {
+            let diff = manifest::diff_manifest(&previous, &local);
+            puts = diff.added;
+            puts.extend(diff.modified);
+        }
+    } else if source == "git" {
         let changes = manifest::git_changes(&root, cli.since.as_deref(), cli.all, &filter)?;
         head = changes.head.clone().or(head);
         puts = changes.put;
@@ -624,6 +670,7 @@ async fn incremental_mode(
         } else {
             changes.deleted
         };
+        deletes.retain(|path| !preserve.matches(path));
     } else {
         let current = manifest::scan_local(&root, &filter, false)?;
         let diff = manifest::diff_manifest(&previous, &current);
@@ -634,13 +681,8 @@ async fn incremental_mode(
         } else {
             diff.deleted
         };
+        deletes.retain(|path| !preserve.matches(path));
     }
-    if profile.delete == "mirror" && !cli.allow_delete {
-        return Err(AppError::new(
-            "delete=mirror requires --allow-delete and a reviewed --dry-run first",
-        ));
-    }
-    deletes.retain(|path| !matches_preserve(profile, path));
 
     let bytes: u64 = puts
         .iter()
@@ -669,6 +711,7 @@ async fn incremental_mode(
             bytes: 0,
             dry_run: cli.dry_run,
             verified: true,
+            changed: false,
             verification: Some(profile.verify.mode.clone()),
             package: None,
             diff: None,
@@ -728,6 +771,7 @@ async fn incremental_mode(
         bytes,
         dry_run: cli.dry_run,
         verified,
+        changed: true,
         verification: Some(profile.verify.mode.clone()),
         package: None,
         diff: None,
@@ -743,19 +787,16 @@ async fn artifact_mode(
     let root = local_root(profile)?;
     ensure_local_path_allowed(connection, &root)?;
     let remote_root = profile.remote_root.trim().to_string();
-    let filter = PathFilter::new(profile.include.clone(), profile.exclude.clone(), true);
+    let filter = PathFilter::new(profile.include.clone(), profile.exclude.clone(), true)?;
     let files = manifest::scan_local(&root, &filter, false)?;
     if files.is_empty() {
         return Err(AppError::new(
             "artifact include list matched no local files",
         ));
     }
+    let deny = manifest::GlobSet::new(&profile.deny)?;
     for relative in files.keys() {
-        if profile
-            .deny
-            .iter()
-            .any(|pattern| manifest::glob_match(pattern, relative))
-        {
+        if deny.matches(relative) {
             return Err(AppError::new(format!(
                 "artifact file rejected by deny list: {}",
                 relative
@@ -800,6 +841,7 @@ async fn artifact_mode(
         bytes,
         dry_run: cli.dry_run,
         verified,
+        changed: true,
         verification: Some(profile.verify.mode.clone()),
         package: None,
         diff: None,
@@ -817,7 +859,7 @@ async fn status_mode(
         profile.include.clone(),
         profile.exclude.clone(),
         profile.effective_kind() == "artifact",
-    );
+    )?;
     let current = manifest::scan_local(&root, &filter, false)?;
     let sftp = open_sftp_session(session, connection).await?;
     let previous = read_remote_manifest(&sftp, &profile.remote_root)
@@ -844,17 +886,11 @@ async fn status_mode(
         bytes,
         dry_run: true,
         verified: true,
+        changed: !diff.is_empty(),
         verification: None,
         package: None,
         diff: Some(diff),
     })
-}
-
-fn matches_preserve(profile: &SyncProfile, relative: &str) -> bool {
-    profile
-        .preserve
-        .iter()
-        .any(|pattern| manifest::glob_match(pattern, relative))
 }
 
 fn remote_parent(path: &str) -> String {
@@ -864,6 +900,50 @@ fn remote_parent(path: &str) -> String {
         Some(_) => "/".to_string(),
         None => ".".to_string(),
     }
+}
+
+async fn read_remote_file_set(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    remote_root: &str,
+) -> AppResult<std::collections::BTreeSet<String>> {
+    let root = remote_root.trim_end_matches('/');
+    let listing = execute_remote_command_with_session_async(
+        session,
+        connection,
+        &format!(
+            "cd {} 2>/dev/null && find . -type f || true",
+            crate::utils::shell_remote_path(root)
+        ),
+        false,
+    )
+    .await?;
+    Ok(listing
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("./"))
+        .filter(|line| {
+            let line = *line;
+            !line.is_empty()
+                && line != MANIFEST_FILE
+                && line != crate::bundle::BUILD_INFO_FILE
+                && !line.ends_with(".tmp")
+                && !line.split('/').any(|segment| segment == ".git")
+        })
+        .map(|line| line.to_string())
+        .collect())
+}
+
+fn mirror_deletes(
+    remote_files: &std::collections::BTreeSet<String>,
+    local_files: &std::collections::BTreeMap<String, crate::manifest::ManifestFile>,
+    preserve: &manifest::GlobSet,
+) -> Vec<String> {
+    remote_files
+        .iter()
+        .filter(|relative| !local_files.contains_key(*relative))
+        .filter(|relative| !preserve.matches(relative))
+        .cloned()
+        .collect()
 }
 
 async fn read_remote_manifest(
@@ -909,15 +989,18 @@ async fn write_remote_manifest(
         file.write_all(&bytes).await?;
         file.shutdown().await?;
     }
-    let _ = sftp.remove_file(sftp_path(&path)).await;
-    sftp.rename(sftp_path(&temp_path), sftp_path(&path))
-        .await
-        .map_err(|error| {
+    let temp = sftp_path(&temp_path);
+    let target = sftp_path(&path);
+    if let Err(error) = sftp.rename(temp.clone(), target.clone()).await {
+        // Servers without POSIX overwrite-rename: drop the old manifest and retry.
+        let _ = sftp.remove_file(target.clone()).await;
+        sftp.rename(temp, target).await.map_err(|retry_error| {
             AppError::new(format!(
-                "Failed to finalize remote manifest {} -> {}: {}",
-                temp_path, path, error
+                "Failed to finalize remote manifest {} -> {}: {} (rename: {})",
+                temp_path, path, retry_error, error
             ))
         })?;
+    }
     Ok(())
 }
 
@@ -1046,7 +1129,7 @@ fn print_summary(summary: &SyncSummary) {
         }
     }
     println!(
-        "profile={} mode={} connection={} put={} deleted={} bytes={} dry_run={} verified={}",
+        "profile={} mode={} connection={} put={} deleted={} bytes={} dry_run={} verified={} changed={}",
         summary.profile,
         summary.mode,
         summary.connection,
@@ -1054,7 +1137,8 @@ fn print_summary(summary: &SyncSummary) {
         summary.files_deleted,
         format_bytes(summary.bytes),
         summary.dry_run,
-        summary.verified
+        summary.verified,
+        summary.changed
     );
     if let Some(verification) = &summary.verification {
         println!("verification={}", verification);
@@ -1078,6 +1162,91 @@ mod tests {
         let mut file = fs::File::create(&path).unwrap();
         file.write_all(content.as_bytes()).unwrap();
         (dir, path)
+    }
+
+    fn minimal_profile() -> SyncProfile {
+        SyncProfile {
+            connection: "devs".to_string(),
+            kind: String::new(),
+            local_root: Some("/tmp".to_string()),
+            remote_root: "/data/repo".to_string(),
+            staging_dir: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            preserve: Vec::new(),
+            deny: Vec::new(),
+            delete: "none".to_string(),
+            source: None,
+            verify: VerifyConfig::default(),
+            bundle: BundleConfig::default(),
+            pre_commands: Vec::new(),
+            post_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unsupported_glob_syntax() {
+        let mut profile = minimal_profile();
+        profile.exclude = vec!["[".to_string()];
+        assert!(profile.validate("incremental").is_err());
+        profile.exclude = Vec::new();
+        profile.deny = vec!["a{b".to_string()];
+        assert!(profile.validate("artifact").is_err());
+        profile.deny = Vec::new();
+        profile.include = vec!["src/**".to_string()];
+        assert!(profile.validate("artifact").is_ok());
+    }
+
+    #[test]
+    fn hooks_run_only_for_real_transfer_modes() {
+        assert!(should_run_hooks("bundle", false));
+        assert!(should_run_hooks("incremental", false));
+        assert!(should_run_hooks("artifact", false));
+        assert!(!should_run_hooks("status", false));
+        assert!(!should_run_hooks("bundle", true));
+        assert!(!should_run_hooks("incremental", true));
+        assert!(!should_run_hooks("artifact", true));
+        assert!(!should_run_hooks("status", true));
+    }
+
+    #[test]
+    fn parse_sync_accepts_eq_form_options() {
+        let cli = parse_sync_args(vec![
+            "incremental".into(),
+            "--since=origin/main".into(),
+            "--if-changed".into(),
+            "mtl".into(),
+        ])
+        .unwrap();
+        assert_eq!(cli.mode, "incremental");
+        assert_eq!(cli.since.as_deref(), Some("origin/main"));
+        assert!(cli.if_changed);
+        let error = parse_sync_args(vec!["bundle".into(), "--ref".into()])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("--ref=VALUE"));
+    }
+
+    #[test]
+    fn mirror_deletes_removes_remote_only_files() {
+        let mut remote = std::collections::BTreeSet::new();
+        remote.insert("src/main.rs".to_string());
+        remote.insert("stale/leftover.o".to_string());
+        remote.insert("target/cache.bin".to_string());
+        remote.insert("data/keep.txt".to_string());
+        let mut local = std::collections::BTreeMap::new();
+        local.insert(
+            "src/main.rs".to_string(),
+            crate::manifest::ManifestFile {
+                size: 1,
+                mtime: 0,
+                sha256: None,
+            },
+        );
+        let preserve =
+            crate::manifest::GlobSet::new(&["target".to_string(), "data".to_string()]).unwrap();
+        let deletes = mirror_deletes(&remote, &local, &preserve);
+        assert_eq!(deletes, vec!["stale/leftover.o".to_string()]);
     }
 
     #[test]

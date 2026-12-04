@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BUILD_INFO_FILE: &str = "BUILD_INFO.txt";
+pub const BUILD_INFO_FILE: &str = "BUILD_INFO.txt";
 const DEFAULT_FORMAT: &str = "tar.zst";
 
 #[derive(Debug, Clone)]
@@ -114,7 +114,7 @@ pub fn build_package(
         .or(opts.git_ref.as_deref())
         .unwrap_or("worktree")
         .to_string();
-    let filter = PathFilter::new(opts.include.clone(), opts.exclude.clone(), false);
+    let filter = PathFilter::new(opts.include.clone(), opts.exclude.clone(), false)?;
     let temp_dir = std::env::temp_dir().join(format!(
         "ssh-wrapper-bundle-{}-{}",
         std::process::id(),
@@ -414,7 +414,17 @@ pub async fn deploy(
     } else {
         build_overlay_script(opts, root, &package_remote)
     };
-    exec_checked(session, connection, &script).await?;
+    if let Err(error) = exec_checked(session, connection, &script).await {
+        if opts.strategy == "swap" {
+            let _ = exec_checked(
+                session,
+                connection,
+                &format!("rm -rf {}", shell_remote_path(&new_dir)),
+            )
+            .await;
+        }
+        return Err(error);
+    }
 
     let expected = built.manifest.file_count();
     let exact = opts.strategy == "swap" && opts.preserve.is_empty();

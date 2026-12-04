@@ -106,19 +106,77 @@ pub fn now_ms() -> u64 {
 }
 
 #[derive(Debug, Clone)]
+pub struct GlobPattern {
+    regex: Regex,
+    has_slash: bool,
+}
+
+impl GlobPattern {
+    pub fn new(pattern: &str) -> AppResult<Self> {
+        if pattern.is_empty() {
+            return Err(AppError::new("glob pattern must not be empty"));
+        }
+        if pattern.contains('[') || pattern.contains('{') {
+            return Err(AppError::new(format!(
+                "unsupported glob syntax in pattern {:?} (only '*', '**' and '?' are supported)",
+                pattern
+            )));
+        }
+        Ok(Self {
+            regex: compile_glob(pattern)?,
+            has_slash: pattern.contains('/'),
+        })
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        if self.has_slash {
+            return self.regex.is_match(path);
+        }
+        path.split('/').any(|segment| self.regex.is_match(segment)) || self.regex.is_match(path)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GlobSet {
+    patterns: Vec<GlobPattern>,
+}
+
+impl GlobSet {
+    pub fn new(patterns: &[String]) -> AppResult<Self> {
+        let mut compiled = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            compiled.push(GlobPattern::new(pattern)?);
+        }
+        Ok(Self { patterns: compiled })
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        self.patterns.iter().any(|pattern| pattern.matches(path))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PathFilter {
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
+    include: Vec<GlobPattern>,
+    exclude: Vec<GlobPattern>,
     pub include_is_whitelist: bool,
 }
 
 impl PathFilter {
-    pub fn new(include: Vec<String>, exclude: Vec<String>, include_is_whitelist: bool) -> Self {
-        Self {
-            include,
-            exclude,
+    pub fn new(
+        include: Vec<String>,
+        exclude: Vec<String>,
+        include_is_whitelist: bool,
+    ) -> AppResult<Self> {
+        Ok(Self {
+            include: GlobSet::new(&include)?.patterns,
+            exclude: GlobSet::new(&exclude)?.patterns,
             include_is_whitelist,
-        }
+        })
     }
 
     pub fn keep(&self, relative: &str) -> bool {
@@ -128,17 +186,11 @@ impl PathFilter {
         if relative.split('/').any(|segment| segment == ".git") {
             return false;
         }
-        let included = self
-            .include
-            .iter()
-            .any(|pattern| glob_match(pattern, relative));
+        let included = self.include.iter().any(|pattern| pattern.matches(relative));
         if self.include_is_whitelist {
             return included;
         }
-        let excluded = self
-            .exclude
-            .iter()
-            .any(|pattern| glob_match(pattern, relative));
+        let excluded = self.exclude.iter().any(|pattern| pattern.matches(relative));
         included || !excluded
     }
 
@@ -146,31 +198,20 @@ impl PathFilter {
         if self.include_is_whitelist {
             return false;
         }
-        let excluded = self
-            .exclude
-            .iter()
-            .any(|pattern| glob_match(pattern, relative));
-        let included = self
-            .include
-            .iter()
-            .any(|pattern| glob_match(pattern, relative));
+        let excluded = self.exclude.iter().any(|pattern| pattern.matches(relative));
+        let included = self.include.iter().any(|pattern| pattern.matches(relative));
         excluded && !included
     }
 }
 
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    if pattern.is_empty() {
-        return false;
+    match GlobPattern::new(pattern) {
+        Ok(compiled) => compiled.matches(path),
+        Err(_) => false,
     }
-    if pattern.contains('/') {
-        return compile_glob(pattern).is_match(path);
-    }
-    path.split('/')
-        .any(|segment| compile_glob(pattern).is_match(segment))
-        || compile_glob(pattern).is_match(path)
 }
 
-fn compile_glob(pattern: &str) -> Regex {
+fn compile_glob(pattern: &str) -> AppResult<Regex> {
     let mut regex = String::from("^");
     let chars: Vec<char> = pattern.chars().collect();
     let mut index = 0;
@@ -201,7 +242,12 @@ fn compile_glob(pattern: &str) -> Regex {
         }
     }
     regex.push('$');
-    Regex::new(&regex).unwrap_or_else(|_| Regex::new("^$").expect("constant regex"))
+    Regex::new(&regex).map_err(|error| {
+        AppError::new(format!(
+            "Failed to compile glob pattern {:?}: {}",
+            pattern, error
+        ))
+    })
 }
 
 fn regex_syntax_escape(ch: char) -> String {
@@ -268,7 +314,7 @@ pub fn manifest_file(
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
+        .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
     let sha256 = if with_hash {
         Some(hash_file(path)?)
@@ -456,8 +502,20 @@ fn same_file(left: &ManifestFile, right: &ManifestFile) -> bool {
     }
     match (&left.sha256, &right.sha256) {
         (Some(a), Some(b)) => a == b,
-        _ => left.mtime == right.mtime,
+        _ => mtime_matches(left.mtime, right.mtime),
     }
+}
+
+fn mtime_matches(left: u64, right: u64) -> bool {
+    if left == right {
+        return true;
+    }
+    [(left, right), (right, left)]
+        .iter()
+        .any(|(ms, secs)| match secs.checked_mul(1000) {
+            Some(low) => *ms >= low && *ms < low + 1000,
+            None => false,
+        })
 }
 
 pub fn local_path(root: &Path, relative: &str) -> AppResult<PathBuf> {
@@ -481,6 +539,26 @@ mod tests {
         assert!(!glob_match("**/*.toml", "a/b/main.rs"));
         assert!(glob_match("src/**", "src/a/b.rs"));
         assert!(!glob_match("src/**", "other/a.rs"));
+        assert!(!glob_match("", "anything"));
+    }
+
+    #[test]
+    fn filter_rejects_invalid_or_unsupported_globs() {
+        assert!(PathFilter::new(vec!["[".to_string()], Vec::new(), false).is_err());
+        assert!(PathFilter::new(Vec::new(), vec!["a{b".to_string()], false).is_err());
+        assert!(PathFilter::new(vec![String::new()], Vec::new(), false).is_err());
+        let filter = PathFilter::new(vec!["src/**".to_string()], Vec::new(), false).unwrap();
+        assert!(filter.keep("src/a/b.rs"));
+    }
+
+    #[test]
+    fn globset_compiles_once_and_matches_any_pattern() {
+        let set = GlobSet::new(&["*.so".to_string(), "lib/**".to_string()]).unwrap();
+        assert!(set.matches("a/b.so"));
+        assert!(set.matches("lib/x/y"));
+        assert!(!set.matches("lib.h"));
+        assert!(GlobSet::default().is_empty());
+        assert!(!GlobSet::default().matches("anything"));
     }
 
     #[test]
@@ -493,7 +571,7 @@ mod tests {
         fs::write(dir.path().join(".git"), b"gitdir").unwrap();
         fs::write(dir.path().join(MANIFEST_FILE), b"{}").unwrap();
 
-        let filter = PathFilter::new(Vec::new(), vec!["target".to_string()], false);
+        let filter = PathFilter::new(Vec::new(), vec!["target".to_string()], false).unwrap();
         let files = scan_local(dir.path(), &filter, false).unwrap();
         assert!(files.contains_key("src/main.rs"));
         assert!(!files.contains_key("target/debug/app"));
@@ -503,7 +581,7 @@ mod tests {
 
     #[test]
     fn whitelist_include_only_keeps_matches() {
-        let filter = PathFilter::new(vec!["*.so".to_string()], Vec::new(), true);
+        let filter = PathFilter::new(vec!["*.so".to_string()], Vec::new(), true).unwrap();
         assert!(filter.keep("lib/a.so"));
         assert!(!filter.keep("lib/a.h"));
     }
@@ -548,6 +626,18 @@ mod tests {
         assert_eq!(diff.modified, vec!["a"]);
         assert_eq!(diff.added, vec!["c"]);
         assert_eq!(diff.deleted, vec!["b"]);
+    }
+
+    #[test]
+    fn mtime_matches_supports_legacy_second_precision() {
+        assert!(mtime_matches(1_764_300_000_123, 1_764_300_000_123));
+        assert!(mtime_matches(1_764_300_000_123, 1_764_300_000));
+        assert!(mtime_matches(1_764_300_000, 1_764_300_000_123));
+        assert!(mtime_matches(1_764_300_000, 1_764_300_000));
+        assert!(mtime_matches(0, 0));
+        assert!(!mtime_matches(1_764_300_000_100, 1_764_300_000_900));
+        assert!(!mtime_matches(1_764_300_000, 1_764_300_001));
+        assert!(!mtime_matches(0, 1_764_300_000_123));
     }
 
     #[test]
