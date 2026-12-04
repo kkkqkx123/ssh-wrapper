@@ -377,6 +377,8 @@ pub struct SyncSummary {
     pub dry_run: bool,
     pub verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<BundleReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<ManifestDiff>,
@@ -572,6 +574,7 @@ async fn bundle_mode(
         bytes: report.bytes,
         dry_run: cli.dry_run,
         verified: report.verified,
+        verification: Some(profile.verify.mode.clone()),
         package: Some(report),
         diff: None,
     })
@@ -588,9 +591,13 @@ async fn incremental_mode(
     let remote_root = profile.remote_root.trim().to_string();
     let filter = PathFilter::new(profile.include.clone(), profile.exclude.clone(), false);
     let sftp = open_sftp_session(session, connection).await?;
-    let previous = read_remote_manifest(&sftp, &remote_root)
-        .await?
-        .unwrap_or_default();
+    let baseline = read_remote_manifest(&sftp, &remote_root).await?;
+    if profile.delete == "mirror" && baseline.is_none() {
+        return Err(AppError::new(
+            "delete=mirror requires an existing remote sync baseline; run a non-mirror incremental sync first",
+        ));
+    }
+    let previous = baseline.unwrap_or_default();
 
     let source = profile.source.as_deref().unwrap_or("git").to_string();
     let source = if source == "git" && !root.join(".git").exists() {
@@ -662,17 +669,19 @@ async fn incremental_mode(
             bytes: 0,
             dry_run: cli.dry_run,
             verified: true,
+            verification: Some(profile.verify.mode.clone()),
             package: None,
             diff: None,
         });
     }
 
+    let mut verified = true;
     if !cli.dry_run {
         for relative in &puts {
             let absolute = manifest::local_path(&root, relative)?;
             let target = ensure_remote_relative(&remote_root, relative)
                 .map_err(|error| AppError::new(format!("{}: {}", relative, error)))?;
-            ensure_remote_dirs(&sftp, &target).await;
+            ensure_remote_dirs(&sftp, &target).await?;
             upload_file_with_sftp_async(&sftp, connection, &absolute, &sftp_path(&target)).await?;
         }
         for relative in &deletes {
@@ -685,16 +694,28 @@ async fn incremental_mode(
             }
             eprintln!("DEL {}", relative);
         }
+        prune_remote_empty_dirs(&sftp, &remote_root, &deletes).await;
+        if profile.verify.mode != "none" {
+            verify_uploaded_files(&sftp, &remote_root, &root, &puts, &profile.verify.mode).await?;
+        }
         let current = manifest::scan_local(&root, &filter, false)?;
+        let mut files = current;
+        if source == "git" {
+            let mut keep: std::collections::BTreeSet<String> =
+                previous.files.keys().cloned().collect();
+            keep.extend(puts.iter().cloned());
+            files.retain(|key, _| keep.contains(key));
+        }
         let manifest = Manifest {
             profile: Some(cli.profile.clone()),
             sha: head,
             git_ref: cli.since.clone(),
             mode: Some("incremental".to_string()),
-            files: current,
+            files,
             ..Manifest::default()
         };
         write_remote_manifest(&sftp, &remote_root, &manifest).await?;
+        verified = profile.verify.mode == "none";
     }
     let _ = sftp.close().await;
 
@@ -706,7 +727,8 @@ async fn incremental_mode(
         files_deleted: deletes.len(),
         bytes,
         dry_run: cli.dry_run,
-        verified: true,
+        verified,
+        verification: Some(profile.verify.mode.clone()),
         package: None,
         diff: None,
     })
@@ -745,29 +767,29 @@ async fn artifact_mode(
         for relative in files.keys() {
             eprintln!("PUT {}", relative);
         }
-    } else {
+    }
+    let mut verified = !cli.dry_run;
+    if !cli.dry_run {
         let sftp = open_sftp_session(session, connection).await?;
-        for relative in files.keys() {
+        let relatives: Vec<String> = files.keys().cloned().collect();
+        for relative in &relatives {
             let absolute = root.join(relative);
             let target = ensure_remote_relative(&remote_root, relative)?;
-            ensure_remote_dirs(&sftp, &target).await;
+            ensure_remote_dirs(&sftp, &target).await?;
             upload_file_with_sftp_async(&sftp, connection, &absolute, &sftp_path(&target)).await?;
         }
-        let _ = sftp.close().await;
         if profile.verify.mode != "none" {
-            if let Some(first) = files.keys().next() {
-                let target = ensure_remote_relative(&remote_root, first)?;
-                let check = format!("test -e {}", crate::utils::shell_remote_path(&target));
-                execute_remote_command_with_session_async(session, connection, &check, false)
-                    .await?;
-            }
+            verify_uploaded_files(&sftp, &remote_root, &root, &relatives, &profile.verify.mode)
+                .await?;
         }
+        let _ = sftp.close().await;
         if profile.verify.sample > 0 {
             eprintln!(
-                "[sync] verify.sample={} (existence check is used for artifacts; per-file hash sampling is future work)",
+                "[sync] verify.sample={} (per-file hash sampling is future work; count/size verification was applied to all uploaded files)",
                 profile.verify.sample
             );
         }
+        verified = profile.verify.mode == "none";
     }
     Ok(SyncSummary {
         mode: cli.mode.clone(),
@@ -777,7 +799,8 @@ async fn artifact_mode(
         files_deleted: 0,
         bytes,
         dry_run: cli.dry_run,
-        verified: true,
+        verified,
+        verification: Some(profile.verify.mode.clone()),
         package: None,
         diff: None,
     })
@@ -821,6 +844,7 @@ async fn status_mode(
         bytes,
         dry_run: true,
         verified: true,
+        verification: None,
         package: None,
         diff: Some(diff),
     })
@@ -847,10 +871,18 @@ async fn read_remote_manifest(
     remote_root: &str,
 ) -> AppResult<Option<Manifest>> {
     let path = format!("{}/{}", remote_root.trim_end_matches('/'), MANIFEST_FILE);
-    match sftp.read(sftp_path(&path)).await {
-        Ok(bytes) => Manifest::load(&bytes).map(Some),
-        Err(_) => Ok(None),
+    if sftp.metadata(sftp_path(&path)).await.is_err() {
+        return Ok(None);
     }
+    let bytes = sftp.read(sftp_path(&path)).await.map_err(|error| {
+        AppError::new(format!("Failed to read remote manifest {}: {}", path, error))
+    })?;
+    Manifest::load(&bytes).map(Some).map_err(|error| {
+        AppError::new(format!(
+            "Remote manifest {} is corrupted: {}. Remove the file and re-run 'sync incremental --all' to rebuild the baseline.",
+            path, error
+        ))
+    })
 }
 
 async fn write_remote_manifest(
@@ -859,28 +891,40 @@ async fn write_remote_manifest(
     manifest: &Manifest,
 ) -> AppResult<()> {
     let path = format!("{}/{}", remote_root.trim_end_matches('/'), MANIFEST_FILE);
+    let temp_path = format!("{}.tmp", path);
     let bytes = manifest.to_bytes()?;
-    let mut file = sftp
-        .open_with_flags(
-            sftp_path(&path),
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
+    {
+        let mut file = sftp
+            .open_with_flags(
+                sftp_path(&temp_path),
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|error| {
+                AppError::new(format!(
+                    "Failed to write remote manifest {}: {}",
+                    temp_path, error
+                ))
+            })?;
+        file.write_all(&bytes).await?;
+        file.shutdown().await?;
+    }
+    let _ = sftp.remove_file(sftp_path(&path)).await;
+    sftp.rename(sftp_path(&temp_path), sftp_path(&path))
         .await
         .map_err(|error| {
             AppError::new(format!(
-                "Failed to write remote manifest {}: {}",
-                path, error
+                "Failed to finalize remote manifest {} -> {}: {}",
+                temp_path, path, error
             ))
         })?;
-    file.write_all(&bytes).await?;
-    file.shutdown().await?;
     Ok(())
 }
 
-async fn ensure_remote_dirs(sftp: &SftpSession, target: &str) {
+async fn ensure_remote_dirs(sftp: &SftpSession, target: &str) -> AppResult<()> {
     let normalized = sftp_path(target);
     let Some((parent, _)) = normalized.rsplit_once('/') else {
-        return;
+        return Ok(());
     };
     let mut current = String::new();
     for segment in parent.split('/') {
@@ -896,8 +940,97 @@ async fn ensure_remote_dirs(sftp: &SftpSession, target: &str) {
             current.push('/');
             current.push_str(segment);
         }
-        let _ = sftp.create_dir(current.clone()).await;
+        if sftp.metadata(current.clone()).await.is_ok() {
+            continue;
+        }
+        let create_error = match sftp.create_dir(current.clone()).await {
+            Ok(()) => continue,
+            Err(error) => error,
+        };
+        if sftp.metadata(current.clone()).await.is_ok() {
+            continue;
+        }
+        return Err(AppError::new(format!(
+            "Failed to create remote directory {}: {}",
+            current, create_error
+        )));
     }
+    Ok(())
+}
+
+async fn verify_uploaded_files(
+    sftp: &SftpSession,
+    remote_root: &str,
+    root: &Path,
+    relatives: &[String],
+    mode: &str,
+) -> AppResult<()> {
+    let check_size = mode.contains("size");
+    for relative in relatives {
+        let target = ensure_remote_relative(remote_root, relative)?;
+        let metadata = sftp.metadata(sftp_path(&target)).await.map_err(|error| {
+            AppError::new(format!(
+                "Verification failed, remote file missing {}: {}",
+                target, error
+            ))
+        })?;
+        if check_size {
+            let expected = fs::metadata(root.join(relative))
+                .map_err(|error| {
+                    AppError::new(format!("Failed to stat local file {}: {}", relative, error))
+                })?
+                .len();
+            let remote = metadata.size.unwrap_or(0);
+            if remote != expected {
+                return Err(AppError::new(format!(
+                    "Verification failed, size mismatch for {}: local {} vs remote {}",
+                    relative, expected, remote
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn prune_remote_empty_dirs(sftp: &SftpSession, remote_root: &str, relatives: &[String]) {
+    let root = sftp_path(remote_root.trim_end_matches('/'));
+    let root = root.trim_end_matches('/').to_string();
+    let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for relative in relatives {
+        let Ok(target) = ensure_remote_relative(&root, relative) else {
+            continue;
+        };
+        let normalized = sftp_path(&target);
+        let Some((parent, _)) = normalized.rsplit_once('/') else {
+            continue;
+        };
+        let mut current = parent.to_string();
+        while is_within_root(&current, &root) {
+            if !dirs.insert(current.clone()) {
+                break;
+            }
+            let Some((upper, _)) = current.rsplit_once('/') else {
+                break;
+            };
+            current = if upper.is_empty() {
+                "/".to_string()
+            } else {
+                upper.to_string()
+            };
+        }
+    }
+    let mut ordered: Vec<String> = dirs.into_iter().collect();
+    ordered.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+    for dir in ordered {
+        let _ = sftp.remove_dir(dir).await;
+    }
+}
+
+fn is_within_root(path: &str, root: &str) -> bool {
+    if root.is_empty() || root == "/" {
+        return !path.is_empty() && path != "/";
+    }
+    path == root || path.starts_with(&format!("{}/", root))
 }
 
 fn print_summary(summary: &SyncSummary) {
@@ -923,6 +1056,9 @@ fn print_summary(summary: &SyncSummary) {
         summary.dry_run,
         summary.verified
     );
+    if let Some(verification) = &summary.verification {
+        println!("verification={}", verification);
+    }
     if let Some(package) = &summary.package {
         println!(
             "package={} sha={} strategy={} remote_root={}",
@@ -1028,5 +1164,18 @@ mod tests {
         };
         assert!(profile.validate("artifact").is_err());
         assert!(profile.validate("bundle").is_err());
+    }
+
+    #[test]
+    fn is_within_root_bounds_directory_pruning() {
+        assert!(is_within_root("/data/repo", "/data/repo"));
+        assert!(is_within_root("/data/repo/a/b", "/data/repo"));
+        assert!(!is_within_root("/data/repo-other", "/data/repo"));
+        assert!(!is_within_root("/data", "/data/repo"));
+        assert!(!is_within_root("", "/data/repo"));
+        assert!(is_within_root("code/dvw/src/a", "code/dvw/src"));
+        assert!(!is_within_root("code/dvw", "code/dvw/src"));
+        assert!(!is_within_root("/", "/data/repo"));
+        assert!(!is_within_root("/", "/"));
     }
 }

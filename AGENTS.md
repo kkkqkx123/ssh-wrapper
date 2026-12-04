@@ -49,10 +49,11 @@ Single-crate Rust binary (`ssh-wrapper`, v0.5.0). All source lives in `src/`.
 - **bundle ref**: `worktree` (default) packs the working tree with tar excludes; `HEAD`/any git ref uses `git archive` so untracked build artifacts never enter the package. Tar excludes are not applied in ref mode because the ref only contains tracked files.
 - **Non-git bundles**: the package `sha` falls back to a 12-char hash of the generated tar contents, so package names remain unique.
 - **Archive safety**: remote `tar -tf` output is validated before extraction; absolute paths, `..`, and `-`-prefixed entries are rejected.
-- **incremental delete modes**: `none` (default), `tracked` (only git-recorded deletions), `mirror` (remote matches local; requires `--allow-delete` and skips `preserve` paths).
-- **sync manifest**: `.ssh-wrapper-sync.json` lives at the remote root and is excluded from scans/bundles. It drives `incremental` manifest baselines and `status`.
+- **incremental delete modes**: `none` (default), `tracked` (only git-recorded deletions), `mirror` (remote matches local; requires an existing remote baseline plus `--allow-delete` and skips `preserve` paths).
+- **sync manifest**: `.ssh-wrapper-sync.json` lives at the remote root and is excluded from scans/bundles. It drives `incremental` manifest baselines and `status`. Writes are atomic (`.tmp` + SFTP rename); a corrupted manifest surfaces an error with rebuild instructions instead of silently degrading to an empty baseline. In git mode the written manifest is converged to `previous.keys ∪ puts` so it only claims files actually present remotely.
 - **Legacy aliases**: `sshls`/`sshx`/`sshupload`/`sshdownload` are now registered in `main.rs` dispatch, matching the help text.
-- **sync verification gaps**: `verify.sample` is reported but per-file hash sampling and rsync for >2 GiB packages are deferred; `verify.mode` supports `none`/`count`/`count+size`.
+- **sync verification**: after `incremental`/`artifact` uploads every file is verified via SFTP `metadata` (`verify.mode`: `none` skips, `count` checks existence, `count+size` also compares sizes; failure aborts the sync). `SyncSummary.verification` reports the applied level; dry-run runs report `verified: false`. `verify.sample` hash sampling and rsync-style delta remain deferred. A failed sync can be repaired by re-running `incremental` (diff recomputes missing files); `post_commands` only run after all uploads succeed.
+- **incremental remote hygiene**: after deletions, empty parent directories within `remoteRoot` are pruned bottom-up (non-empty dirs untouched). `ensure_remote_dirs` stats each level first and reports real creation failures instead of silently ignoring them. See `docs/plan/project-sync-fixes.md` for the full review findings.
 
 ## Maintenance
 

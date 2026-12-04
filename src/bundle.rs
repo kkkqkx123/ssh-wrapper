@@ -362,7 +362,7 @@ pub async fn deploy(
             sha: built.sha.clone(),
             files: built.manifest.file_count(),
             bytes: built.manifest.total_bytes(),
-            verified: true,
+            verified: false,
             strategy: opts.strategy.clone(),
             remote_root: remote_root.to_string(),
         });
