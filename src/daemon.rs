@@ -5,15 +5,15 @@ use crate::transfer::{download_file_with_session_async, upload_file_with_session
 #[cfg(windows)]
 use crate::utils::home_dir;
 use crate::utils::{
-    block_with_timeout, canonical_or_absolute, lock_file_exclusive, path_absolute,
-    path_absolute_from, resolve_pty, shell_single_quote, unlock_file, ConfigSnapshot,
+    block_with_timeout, canonical_or_absolute, path_absolute, path_absolute_from, resolve_pty,
+    shell_single_quote, ConfigSnapshot,
 };
 use russh::Disconnect;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -197,26 +197,14 @@ fn matches_empty_daemon_response(response: &AppResult<DaemonResponse>) -> bool {
 }
 
 struct DaemonStartLock {
-    file: File,
+    _guard: crate::utils::FileLockGuard,
 }
 
 impl DaemonStartLock {
     fn acquire(socket_path: &Path) -> AppResult<Self> {
         let lock_path = socket_path.with_extension("lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
-        lock_file_exclusive(&file)?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for DaemonStartLock {
-    fn drop(&mut self) {
-        let _ = unlock_file(&self.file);
+        let guard = crate::utils::FileLockGuard::acquire_blocking(&lock_path)?;
+        Ok(Self { _guard: guard })
     }
 }
 

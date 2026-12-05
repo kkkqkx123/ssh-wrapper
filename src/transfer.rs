@@ -153,15 +153,20 @@ async fn upload_file_once(
 
     remote_file.shutdown().await?;
     verify_remote_temp_size(sftp, temp_remote_path, file_size).await?;
-    let _ = sftp.remove_file(remote_path.to_string()).await;
-    sftp.rename(temp_remote_path.to_string(), remote_path.to_string())
+    if let Err(first) = sftp
+        .rename(temp_remote_path.to_string(), remote_path.to_string())
         .await
-        .map_err(|error| {
-            AppError::new(format!(
-                "Failed to rename temp file on {}: {}",
-                connection.name, error
-            ))
-        })?;
+    {
+        let _ = sftp.remove_file(remote_path.to_string()).await;
+        sftp.rename(temp_remote_path.to_string(), remote_path.to_string())
+            .await
+            .map_err(|retry| {
+                AppError::new(format!(
+                    "Failed to rename temp file on {}: {} (rename: {})",
+                    connection.name, retry, first
+                ))
+            })?;
+    }
     let _ = sftp.remove_file(temp_remote_meta_path.to_string()).await;
     eprintln!("Upload completed: {} bytes", file_size);
     Ok(())

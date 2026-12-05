@@ -21,12 +21,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 const SYNC_CONFIG_VERSION: u8 = 1;
 const MODES: [&str; 4] = ["bundle", "incremental", "artifact", "status"];
 const DEFAULT_LOCK_TTL_SECS: u64 = 30 * 60;
 pub const REMOTE_LEASE_FILE: &str = ".ssh-wrapper-sync.lock";
+const LEASE_REFRESH_EVERY_FILES: usize = 50;
+const LEASE_REFRESH_INTERVAL_MS: u64 = 5 * 60 * 1000;
+const LEASE_READ_RETRIES: usize = 3;
+const HEARTBEAT_MIN_MS: u64 = 5_000;
+const HEARTBEAT_MAX_MS: u64 = 10 * 60 * 1000;
+
+fn heartbeat_interval_ms(ttl_secs: u64) -> u64 {
+    (ttl_secs.saturating_mul(1000) / 3).clamp(HEARTBEAT_MIN_MS, HEARTBEAT_MAX_MS)
+}
 
 pub const HELP_SYNC: &str = "\
 ssh-wrapper sync - Project-level code / artifact synchronization over SSH.
@@ -66,9 +76,17 @@ never stored in sync.json. See docs/plan/project-sync-plan.md for the schema.
 
 Concurrency:
   Mutating modes take a per-profile local lock and a remote lease at remoteRoot.
-  status and --dry-run are read-only and take neither. A conflict exits 4; use
-  'sync status <profile>' to inspect localLockHeld / remoteLease / staleScratch.
-  lockTtlSecs (profile option, default 1800) controls remote lease expiry.
+  status and --dry-run are read-only and take neither (no local sweep either).
+  A conflict exits 4; use 'sync status <profile>' to inspect
+  localLockHeld / remoteLease / staleScratch.
+  lockTtlSecs (profile option, default 1800) controls remote lease expiry;
+  the lease is refreshed at stage boundaries, every 50 files / 5 min in
+  long loops, and by a heartbeat every ttl/3 while the body runs, but a
+  larger lockTtlSecs is still the backstop for very long steps. All writers
+  need synced clocks (NTP). Incremental has
+  no remote snapshot (readers may see a mixed tree); use bundle swap for
+  atomic switches. Do not share staging_dir with the same package prefix
+  across profiles (keep_packages would delete each other's packages).
 
 Exit codes:
   0 success   1 generic error   4 concurrency conflict (lock/lease/baseline)
@@ -502,14 +520,18 @@ fn run_inner(cli: SyncCli) -> AppResult<()> {
         })?
         .clone();
     profile.validate(&cli.mode)?;
+    warn_shared_staging(&file);
+    reject_shared_staging_for_bundle(&file, &profile, &cli.profile, &cli.mode, cli.dry_run)?;
     let _local_lock = if should_take_local_lock(&cli.mode, cli.dry_run) {
         Some(acquire_profile_lock(&config_path, &cli.profile)?)
     } else {
         None
     };
-    let swept = crate::utils::sweep_stale_local_temp_dirs(now_ms(), LOCAL_TEMP_TTL_MS);
-    if swept > 0 && !cli.json {
-        eprintln!("[sync] removed {} stale local bundle temp dir(s)", swept);
+    if should_take_local_lock(&cli.mode, cli.dry_run) {
+        let swept = crate::utils::sweep_stale_local_temp_dirs(now_ms(), LOCAL_TEMP_TTL_MS);
+        if swept > 0 && !cli.json {
+            eprintln!("[sync] removed {} stale local bundle temp dir(s)", swept);
+        }
     }
     prepare_connection_config(&config_path, &profile.connection)?;
     let configs = load_config_for_connection(&config_path, &profile.connection)?;
@@ -542,6 +564,87 @@ fn should_take_local_lock(mode: &str, dry_run: bool) -> bool {
 
 fn should_take_remote_lease(mode: &str, dry_run: bool) -> bool {
     mode != "status" && !dry_run
+}
+
+fn effective_staging(profile: &SyncProfile, remote_root: &str) -> String {
+    profile
+        .staging_dir
+        .clone()
+        .unwrap_or_else(|| remote_parent(remote_root))
+}
+
+fn warn_shared_staging(file: &SyncConfigFile) {
+    use std::collections::HashMap;
+    let mut owners: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (name, profile) in &file.profiles {
+        let staging = effective_staging(profile, profile.remote_root.trim());
+        let prefix = profile
+            .bundle
+            .name_template
+            .split("{sha}")
+            .next()
+            .unwrap_or("")
+            .to_string();
+        owners
+            .entry((staging, prefix))
+            .or_default()
+            .push(name.clone());
+    }
+    for ((staging, prefix), names) in owners {
+        if names.len() > 1 && !prefix.is_empty() {
+            eprintln!(
+                "[sync] warning: profiles {:?} share staging '{}' with package prefix '{}'; keep_packages may delete each other's packages. Use distinct staging_dir or name_template prefixes.",
+                names, staging, prefix
+            );
+        }
+    }
+}
+
+fn reject_shared_staging_for_bundle(
+    file: &SyncConfigFile,
+    current: &SyncProfile,
+    current_name: &str,
+    mode: &str,
+    dry_run: bool,
+) -> AppResult<()> {
+    if mode != "bundle" || dry_run || current.bundle.keep_packages == 0 {
+        return Ok(());
+    }
+    let staging = effective_staging(current, current.remote_root.trim());
+    let prefix = current
+        .bundle
+        .name_template
+        .split("{sha}")
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let mut owners = vec![current_name.to_string()];
+    for (name, other) in &file.profiles {
+        if name == current_name {
+            continue;
+        }
+        let other_staging = effective_staging(other, other.remote_root.trim());
+        let other_prefix = other
+            .bundle
+            .name_template
+            .split("{sha}")
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if other_staging == staging && other_prefix == prefix {
+            owners.push(name.clone());
+        }
+    }
+    if owners.len() > 1 {
+        return Err(AppError::new(format!(
+            "profiles {:?} share staging '{}' with package prefix '{}'; refusing bundle with keep_packages={} to avoid deleting each other's packages. Use distinct staging_dir or name_template prefixes.",
+            owners, staging, prefix, current.bundle.keep_packages
+        )));
+    }
+    Ok(())
 }
 
 fn profile_lock_path(config_path: &Path, profile: &str) -> AppResult<PathBuf> {
@@ -596,7 +699,29 @@ async fn execute_async(
     } else {
         None
     };
-    let result = run_sync_body(&session, connection, cli, profile, lease.as_ref()).await;
+    let result = if let Some(active) = lease.as_ref() {
+        let interval = heartbeat_interval_ms(profile.effective_lock_ttl_secs());
+        let body = run_sync_body(&session, connection, cli, profile, Some(active));
+        let heartbeat = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(interval)).await;
+                refresh_remote_lease(&session, connection, active).await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), AppError>(())
+        };
+        tokio::select! {
+            body_result = body => body_result,
+            heartbeat_result = heartbeat => {
+                match heartbeat_result {
+                    Ok(()) => Err(AppError::new("heartbeat stopped unexpectedly")),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    } else {
+        run_sync_body(&session, connection, cli, profile, None).await
+    };
     if let Some(active) = lease.as_ref() {
         if let Err(error) = release_remote_lease(&session, connection, active).await {
             eprintln!("[sync] failed to release remote lease: {}", error);
@@ -617,14 +742,20 @@ async fn run_sync_body(
 ) -> AppResult<SyncSummary> {
     if let Some(active) = lease {
         refresh_remote_lease(session, connection, active).await?;
+        let mut reclaimed = 0;
         match cleanup_remote_scratch(session, connection, &profile.remote_root).await {
-            Ok(0) => {}
-            Ok(removed) => {
-                if !cli.json {
-                    eprintln!("[sync] reclaimed {} stale remote scratch file(s)", removed);
-                }
-            }
+            Ok(count) => reclaimed += count,
             Err(error) => eprintln!("[sync] remote scratch cleanup skipped: {}", error),
+        }
+        let staging = effective_staging(profile, &profile.remote_root);
+        if staging.trim_end_matches('/') != profile.remote_root.trim().trim_end_matches('/') {
+            match cleanup_remote_scratch(session, connection, &staging).await {
+                Ok(count) => reclaimed += count,
+                Err(error) => eprintln!("[sync] staging scratch cleanup skipped: {}", error),
+            }
+        }
+        if reclaimed > 0 && !cli.json {
+            eprintln!("[sync] reclaimed {} stale remote scratch file(s)", reclaimed);
         }
     }
     if should_run_hooks(&cli.mode, cli.dry_run) {
@@ -732,6 +863,7 @@ async fn bundle_mode(
     if let Some(active) = lease {
         refresh_remote_lease(session, connection, active).await?;
     }
+    let lease_parts = lease.map(|active| (active.path.as_str(), active.nonce.as_str()));
     let deploy_result = bundle::deploy(
         session,
         connection,
@@ -741,6 +873,7 @@ async fn bundle_mode(
         &staging,
         cli.dry_run,
         cli.keep_prev,
+        lease_parts,
     )
     .await;
     if let Some(dir) = built.local_path.parent() {
@@ -884,12 +1017,25 @@ async fn incremental_mode(
         if let Some(active) = lease {
             refresh_remote_lease(session, connection, active).await?;
         }
+        let mut last_refresh_ms = now_ms();
+        let mut since_refresh_files: usize = 0;
         for relative in &puts {
             let absolute = manifest::local_path(&root, relative)?;
             let target = ensure_remote_relative(&remote_root, relative)
                 .map_err(|error| AppError::new(format!("{}: {}", relative, error)))?;
             ensure_remote_dirs(&sftp, &target).await?;
             upload_file_with_sftp_async(&sftp, connection, &absolute, &sftp_path(&target)).await?;
+            since_refresh_files += 1;
+            if let Some(active) = lease {
+                let now = now_ms();
+                if since_refresh_files >= LEASE_REFRESH_EVERY_FILES
+                    || now.saturating_sub(last_refresh_ms) >= LEASE_REFRESH_INTERVAL_MS
+                {
+                    refresh_remote_lease(session, connection, active).await?;
+                    last_refresh_ms = now;
+                    since_refresh_files = 0;
+                }
+            }
         }
         for relative in &deletes {
             let target = ensure_remote_relative(&remote_root, relative)?;
@@ -999,11 +1145,24 @@ async fn artifact_mode(
         }
         let sftp = open_sftp_session(session, connection).await?;
         let relatives: Vec<String> = files.keys().cloned().collect();
+        let mut last_refresh_ms = now_ms();
+        let mut since_refresh_files: usize = 0;
         for relative in &relatives {
             let absolute = root.join(relative);
             let target = ensure_remote_relative(&remote_root, relative)?;
             ensure_remote_dirs(&sftp, &target).await?;
             upload_file_with_sftp_async(&sftp, connection, &absolute, &sftp_path(&target)).await?;
+            since_refresh_files += 1;
+            if let Some(active) = lease {
+                let now = now_ms();
+                if since_refresh_files >= LEASE_REFRESH_EVERY_FILES
+                    || now.saturating_sub(last_refresh_ms) >= LEASE_REFRESH_INTERVAL_MS
+                {
+                    refresh_remote_lease(session, connection, active).await?;
+                    last_refresh_ms = now;
+                    since_refresh_files = 0;
+                }
+            }
         }
         if profile.verify.mode != "none" {
             verify_uploaded_files(&sftp, &remote_root, &root, &relatives, &profile.verify.mode)
@@ -1053,10 +1212,17 @@ async fn status_mode(
     let previous = previous.unwrap_or_default();
     let remote_lease = read_lease_status(&sftp, &profile.remote_root).await;
     let _ = sftp.close().await;
-    let stale_scratch = list_stale_remote_scratch(session, connection, &profile.remote_root)
+    let mut stale_scratch = list_stale_remote_scratch(session, connection, &profile.remote_root)
         .await
         .map(|items| items.len())
         .unwrap_or(0);
+    let staging = effective_staging(profile, &profile.remote_root);
+    if staging.trim_end_matches('/') != profile.remote_root.trim().trim_end_matches('/') {
+        stale_scratch += list_stale_remote_scratch(session, connection, &staging)
+            .await
+            .map(|items| items.len())
+            .unwrap_or(0);
+    }
     let lock_path = profile_lock_path(&cli.global.config_path, &cli.profile)?;
     let local_lock_held = FileLockGuard::is_locked_by_other(&lock_path).unwrap_or(false);
     let diff = manifest::diff_manifest(&previous, &current);
@@ -1231,9 +1397,9 @@ struct LeaseRecord {
 }
 
 #[derive(Debug, Clone)]
-struct RemoteLease {
-    path: String,
-    nonce: String,
+pub(crate) struct RemoteLease {
+    pub(crate) path: String,
+    pub(crate) nonce: String,
 }
 
 fn new_nonce() -> String {
@@ -1259,15 +1425,23 @@ fn lease_path(remote_root: &str) -> String {
 }
 
 async fn read_lease_record(sftp: &SftpSession, path: &str) -> AppResult<LeaseRecord> {
-    let bytes = sftp.read(path.to_string()).await.map_err(|error| {
-        AppError::new(format!("Failed to read remote lease {}: {}", path, error))
-    })?;
-    serde_json::from_slice(&bytes).map_err(|error| {
-        AppError::new(format!(
-            "Remote lease {} is corrupted: {}. Remove it with --break-lock.",
-            path, error
-        ))
-    })
+    let mut last_error = String::new();
+    for _ in 0..LEASE_READ_RETRIES {
+        let bytes = sftp.read(path.to_string()).await.map_err(|error| {
+            AppError::new(format!("Failed to read remote lease {}: {}", path, error))
+        })?;
+        match serde_json::from_slice::<LeaseRecord>(&bytes) {
+            Ok(record) => return Ok(record),
+            Err(error) => {
+                last_error = error.to_string();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Err(AppError::new(format!(
+        "Remote lease {} is corrupted: {}. Remove it with --break-lock.",
+        path, last_error
+    )))
 }
 
 fn lease_conflict(record: &LeaseRecord, path: &str) -> AppError {
@@ -1352,8 +1526,22 @@ async fn acquire_lease_with_sftp(
         .await
     {
         Ok(mut file) => {
-            file.write_all(&bytes).await?;
-            file.shutdown().await?;
+            let outcome: AppResult<()> = async {
+                file.write_all(&bytes).await?;
+                file.shutdown().await?;
+                Ok(())
+            }
+            .await;
+            if let Err(write_error) = outcome {
+                let owned_by_other = read_lease_record(sftp, &target)
+                    .await
+                    .ok()
+                    .is_some_and(|observed| observed.nonce != record.nonce);
+                if !owned_by_other {
+                    let _ = sftp.remove_file(target.clone()).await;
+                }
+                return Err(write_error);
+            }
             true
         }
         Err(_) => false,
@@ -1390,8 +1578,7 @@ async fn acquire_lease_with_sftp(
     }
     let mut claimed = record;
     claimed.nonce = new_nonce();
-    crate::transfer::upload_bytes_with_sftp_async(sftp, &serde_json::to_vec(&claimed)?, &target)
-        .await?;
+    crate::transfer::upload_bytes_atomic(sftp, &serde_json::to_vec(&claimed)?, &target).await?;
     let observed = read_lease_record(sftp, &target).await?;
     if observed.nonce != claimed.nonce {
         return Err(AppError::conflict(
@@ -1437,8 +1624,7 @@ async fn refresh_lease_with_sftp(sftp: &SftpSession, lease: &RemoteLease) -> App
         ));
     }
     record.ts_ms = now_ms();
-    crate::transfer::upload_bytes_with_sftp_async(sftp, &serde_json::to_vec(&record)?, &lease.path)
-        .await
+    crate::transfer::upload_bytes_atomic(sftp, &serde_json::to_vec(&record)?, &lease.path).await
 }
 
 async fn release_remote_lease(
@@ -1459,7 +1645,7 @@ async fn release_remote_lease(
 }
 
 fn remote_scratch_patterns() -> &'static str {
-    "-name '*.part' -o -name '*.part.meta' -o -name '.ssh-wrapper-sync.json*.tmp'"
+    "-name '*.part' -o -name '*.part.meta' -o -name '.ssh-wrapper-sync.json*.tmp' -o -name 'BUILD_INFO.txt.*.tmp' -o -name '.ssh-wrapper-sync.lock.*.tmp'"
 }
 
 async fn list_stale_remote_scratch(
@@ -1494,6 +1680,8 @@ fn is_reclaimable_scratch(relative: &str) -> bool {
     name.ends_with(".part")
         || name.ends_with(".part.meta")
         || (name.starts_with(MANIFEST_FILE) && name.ends_with(".tmp"))
+        || (name.starts_with(crate::bundle::BUILD_INFO_FILE) && name.ends_with(".tmp"))
+        || (name.starts_with(REMOTE_LEASE_FILE) && name.ends_with(".tmp"))
 }
 
 async fn cleanup_remote_scratch(
@@ -1900,6 +2088,8 @@ mod tests {
         assert!(is_reclaimable_scratch("src/lib.part"));
         assert!(is_reclaimable_scratch("src/lib.part.meta"));
         assert!(is_reclaimable_scratch(".ssh-wrapper-sync.json.42.1.tmp"));
+        assert!(is_reclaimable_scratch("BUILD_INFO.txt.42.1.2.tmp"));
+        assert!(is_reclaimable_scratch(".ssh-wrapper-sync.lock.42.1.2.tmp"));
         assert!(!is_reclaimable_scratch(REMOTE_LEASE_FILE));
         assert!(!is_reclaimable_scratch(MANIFEST_FILE));
         assert!(!is_reclaimable_scratch(crate::bundle::BUILD_INFO_FILE));
@@ -1948,5 +2138,37 @@ mod tests {
         assert!(should_take_remote_lease("bundle", false));
         assert!(!should_take_remote_lease("bundle", true));
         assert!(!should_take_remote_lease("status", false));
+    }
+
+    #[test]
+    fn heartbeat_interval_is_clamped() {
+        assert_eq!(heartbeat_interval_ms(1800), 600_000);
+        assert_eq!(heartbeat_interval_ms(20), 6_666);
+        assert_eq!(heartbeat_interval_ms(0), HEARTBEAT_MIN_MS);
+        assert_eq!(heartbeat_interval_ms(100_000), HEARTBEAT_MAX_MS);
+    }
+
+    #[test]
+    fn shared_staging_rejects_mutating_bundle_only() {
+        let mut a = minimal_profile();
+        a.remote_root = "/data/a".to_string();
+        a.staging_dir = Some("/tmp/shared".to_string());
+        a.bundle.name_template = "pkg-{sha}.tar.gz".to_string();
+        a.bundle.keep_packages = 2;
+        let mut b = minimal_profile();
+        b.remote_root = "/data/b".to_string();
+        b.staging_dir = Some("/tmp/shared".to_string());
+        b.bundle.name_template = "pkg-{sha}.tar.gz".to_string();
+        b.bundle.keep_packages = 2;
+        let mut profiles = HashMap::new();
+        profiles.insert("a".to_string(), a.clone());
+        profiles.insert("b".to_string(), b);
+        let file = SyncConfigFile { version: 1, profiles };
+        assert!(reject_shared_staging_for_bundle(&file, &a, "a", "bundle", false).is_err());
+        assert!(reject_shared_staging_for_bundle(&file, &a, "a", "status", false).is_ok());
+        assert!(reject_shared_staging_for_bundle(&file, &a, "a", "bundle", true).is_ok());
+        let mut c = a.clone();
+        c.bundle.keep_packages = 0;
+        assert!(reject_shared_staging_for_bundle(&file, &c, "a", "bundle", false).is_ok());
     }
 }

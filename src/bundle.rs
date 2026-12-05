@@ -5,6 +5,7 @@ use crate::ssh::execute_remote_command_with_session_async;
 use crate::utils::{
     ensure_remote_relative, format_bytes, sftp_path, shell_remote_path, REMOTE_SCRATCH_TTL_MS,
 };
+use russh_sftp::client::SftpSession;
 use russh::client;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -337,6 +338,57 @@ pub async fn probe_remote_zstd(
     }
 }
 
+async fn read_manifest_fingerprint(
+    sftp: &SftpSession,
+    manifest_remote: &str,
+) -> AppResult<Option<String>> {
+    if sftp
+        .metadata(sftp_path(manifest_remote))
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let bytes = sftp.read(sftp_path(manifest_remote)).await.map_err(|error| {
+        AppError::new(format!(
+            "Failed to read remote manifest {}: {}",
+            manifest_remote, error
+        ))
+    })?;
+    Ok(Some(crate::utils::hash_bytes(&bytes)))
+}
+
+async fn refresh_lease_via_sftp(sftp: &SftpSession, lease_path: &str, lease_nonce: &str) -> AppResult<()> {
+    let bytes = sftp.read(lease_path.to_string()).await.map_err(|error| {
+        AppError::new(format!("Failed to read remote lease {}: {}", lease_path, error))
+    })?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        AppError::new(format!(
+            "Remote lease {} is corrupted: {}. Remove it with --break-lock.",
+            lease_path, error
+        ))
+    })?;
+    if value.get("nonce").and_then(|item| item.as_str()) != Some(lease_nonce) {
+        return Err(AppError::conflict(
+            crate::error::CODE_SYNC_LEASE_HELD,
+            "the remote lease is no longer owned by this process",
+        )
+        .with_detail("leasePath", lease_path.to_string())
+        .with_detail(
+            "hint",
+            "another sync preempted this lease (likely an expired TTL); raise lockTtlSecs for long runs",
+        ));
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "tsMs".to_string(),
+            serde_json::Value::from(crate::utils::now_ms()),
+        );
+    }
+    let refreshed = serde_json::to_vec(&value)?;
+    crate::transfer::upload_bytes_atomic(sftp, &refreshed, lease_path).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn deploy(
     session: &client::Handle<crate::ssh::RusshClient>,
@@ -347,6 +399,7 @@ pub async fn deploy(
     staging_dir: &str,
     dry_run: bool,
     keep_prev: bool,
+    lease: Option<(&str, &str)>,
 ) -> AppResult<BundleReport> {
     let package_remote = format!("{}/{}", staging_dir.trim_end_matches('/'), built.name);
     if dry_run {
@@ -371,6 +424,8 @@ pub async fn deploy(
     }
 
     let sftp = crate::ssh::open_sftp_session(session, connection).await?;
+    let manifest_remote_early = format!("{}/{}", remote_root.trim_end_matches('/'), MANIFEST_FILE);
+    let baseline_before = read_manifest_fingerprint(&sftp, &manifest_remote_early).await?;
     exec_checked(
         session,
         connection,
@@ -400,6 +455,27 @@ pub async fn deploy(
             built.manifest.file_count()
         )));
     }
+    if let Some((lease_path, lease_nonce)) = lease {
+        refresh_lease_via_sftp(&sftp, lease_path, lease_nonce).await?;
+    }
+    // Swap replaces the whole root, so a post-swap manifest comparison would always
+    // differ (new tree has no manifest yet). Check for concurrent writers before the
+    // swap instead, while abort is still cheap.
+    if opts.strategy == "swap" {
+        let baseline_now = read_manifest_fingerprint(&sftp, &manifest_remote_early).await?;
+        if baseline_before != baseline_now {
+            let _ = sftp.close().await;
+            return Err(AppError::conflict(
+                crate::error::CODE_SYNC_BASELINE_CHANGED,
+                "the remote manifest changed while this bundle was deploying; aborting instead of overwriting the newer baseline",
+            )
+            .with_detail("remoteRoot", remote_root.to_string())
+            .with_detail(
+                "hint",
+                "re-run once the other writer finishes; nothing was swapped yet",
+            ));
+        }
+    }
 
     let root = remote_root.trim_end_matches('/');
     let new_dir = format!(
@@ -427,6 +503,9 @@ pub async fn deploy(
             .await;
         }
         return Err(error);
+    }
+    if let Some((lease_path, lease_nonce)) = lease {
+        refresh_lease_via_sftp(&sftp, lease_path, lease_nonce).await?;
     }
 
     let expected = built.manifest.file_count();
@@ -458,6 +537,24 @@ pub async fn deploy(
         }
     };
 
+    if let Some((lease_path, lease_nonce)) = lease {
+        refresh_lease_via_sftp(&sftp, lease_path, lease_nonce).await?;
+    }
+    if opts.strategy != "swap" {
+        let baseline_now = read_manifest_fingerprint(&sftp, &manifest_remote_early).await?;
+        if baseline_before != baseline_now {
+            let _ = sftp.close().await;
+            return Err(AppError::conflict(
+                crate::error::CODE_SYNC_BASELINE_CHANGED,
+                "the remote manifest changed while this bundle was deploying; aborting instead of overwriting the newer baseline",
+            )
+            .with_detail("remoteRoot", root.to_string())
+            .with_detail(
+                "hint",
+                "re-run once the other writer finishes; the deployed tree is already present remotely",
+            ));
+        }
+    }
     if let Some(info) = &built.build_info {
         let info_remote = format!("{}/{}", root, BUILD_INFO_FILE);
         crate::transfer::upload_bytes_atomic(&sftp, info.as_bytes(), &sftp_path(&info_remote))
@@ -515,9 +612,9 @@ pub async fn deploy(
     })
 }
 
-/// Best-effort reclamation of staging dirs left behind by a crashed deploy.
-/// Runs before the current deploy creates its own `.ssh-wrapper-new.<sha>` dir,
-/// and only touches dirs older than `REMOTE_SCRATCH_TTL_MS`.
+/// Best-effort reclamation of staging leftovers from a crashed deploy.
+/// Cleans crashed swap dirs and interrupted package uploads (`.part` files).
+/// Only touches entries older than `REMOTE_SCRATCH_TTL_MS`.
 async fn cleanup_staging_scratch(
     session: &client::Handle<crate::ssh::RusshClient>,
     connection: &Connection,
@@ -525,17 +622,23 @@ async fn cleanup_staging_scratch(
     keep_prev: bool,
 ) {
     let ttl_minutes = (REMOTE_SCRATCH_TTL_MS / 60_000).max(1);
-    let mut name_expr = String::from("-name '.ssh-wrapper-new.*'");
+    let mut dir_expr = String::from("-name '.ssh-wrapper-new.*'");
     if !keep_prev {
-        name_expr.push_str(" -o -name '.ssh-wrapper-prev.*'");
+        dir_expr.push_str(" -o -name '.ssh-wrapper-prev.*'");
     }
-    let command = format!(
+    let dir_command = format!(
         "set +e; find {staging} -maxdepth 1 -type d \\( {names} \\) -mmin +{ttl} -exec rm -rf {{}} + 2>/dev/null; true",
         staging = shell_remote_path(staging_dir),
-        names = name_expr,
+        names = dir_expr,
         ttl = ttl_minutes
     );
-    let _ = execute_remote_command_with_session_async(session, connection, &command, false).await;
+    let _ = execute_remote_command_with_session_async(session, connection, &dir_command, false).await;
+    let file_command = format!(
+        "set +e; find {staging} -maxdepth 1 -type f \\( -name '*.part' -o -name '*.part.meta' \\) -mmin +{ttl} -delete 2>/dev/null; true",
+        staging = shell_remote_path(staging_dir),
+        ttl = ttl_minutes
+    );
+    let _ = execute_remote_command_with_session_async(session, connection, &file_command, false).await;
 }
 
 fn build_overlay_script(opts: &BundleOptions, root: &str, package_remote: &str) -> String {
@@ -574,11 +677,19 @@ fn build_swap_script(
             parent = shell_remote_path(parent)
         ));
     }
+    // Lease must survive the swap: it lives inside remoteRoot and would otherwise
+    // move to prev with the old tree. Keep the holder's lease in the new root so
+    // post-swap refreshes still find it. Name must match sync::REMOTE_LEASE_FILE.
+    let lease_name = ".ssh-wrapper-sync.lock";
+    let prev_lease = format!("{}/{}", prev_dir.trim_end_matches('/'), lease_name);
+    let root_lease = format!("{}/{}", root.trim_end_matches('/'), lease_name);
     script.push_str(&format!(
-        "; if [ -e {root} ]; then rm -rf {prev}; mv {root} {prev}; fi; mv {new} {root}",
+        "; if [ -e {root} ]; then rm -rf {prev}; mv {root} {prev}; fi; mv {new} {root}; if [ -e {prev_lease} ]; then cp -a {prev_lease} {root_lease}; fi",
         root = shell_remote_path(root),
         prev = shell_remote_path(prev_dir),
-        new = shell_remote_path(new_dir)
+        new = shell_remote_path(new_dir),
+        prev_lease = shell_remote_path(&prev_lease),
+        root_lease = shell_remote_path(&root_lease)
     ));
     script
 }

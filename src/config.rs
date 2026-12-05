@@ -7,7 +7,7 @@ use rand_core::{OsRng, RngCore};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -127,29 +127,14 @@ struct SecretItem {
 }
 
 struct MigrationLock {
-    file: File,
+    _guard: crate::utils::FileLockGuard,
 }
 
 impl MigrationLock {
     fn acquire(config_path: &Path) -> AppResult<Self> {
         let path = config_dir(config_path)?.join(MIGRATION_LOCK_FILE);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        crate::utils::lock_file_exclusive(&file)?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for MigrationLock {
-    fn drop(&mut self) {
-        let _ = crate::utils::unlock_file(&self.file);
+        let guard = crate::utils::FileLockGuard::acquire_blocking(&path)?;
+        Ok(Self { _guard: guard })
     }
 }
 
@@ -709,7 +694,7 @@ fn migrate_plain_password_for_connection(
 
 fn write_config_values(config_path: &Path, values: &[serde_json::Value]) -> AppResult<()> {
     let raw = serde_json::to_vec_pretty(values)?;
-    let tmp = config_path.with_extension("tmp");
+    let tmp = crate::utils::local_scratch_path(config_path, "write");
     fs::write(&tmp, raw)?;
     fs::rename(tmp, config_path)?;
     Ok(())
