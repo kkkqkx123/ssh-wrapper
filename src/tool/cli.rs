@@ -47,20 +47,33 @@ fn schema_tool(tool: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Resolve tool arguments from stdin. Stdin carries the sensitive payload
+/// so process tables only show scalar flags. Empty input means an empty
+/// object, keeping arg-free tools usable.
+fn read_args_value(cli: &ToolCli) -> AppResult<Value> {
+    if !cli.args_stdin {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|error| AppError::new(format!("--args-stdin is not valid JSON: {error}")))?;
+    if !value.is_object() {
+        return Err(AppError::new("--args-stdin must be a JSON object"));
+    }
+    Ok(value)
+}
+
 fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
     let connection_name = cli
         .connection_name
         .clone()
         .ok_or_else(|| AppError::new("--conn <connectionName> is required for `tool run`"))?;
 
-    let args_value: Value = match &cli.args_json {
-        Some(raw) => serde_json::from_str(raw)
-            .map_err(|error| AppError::new(format!("--args is not valid JSON: {error}")))?,
-        None => Value::Object(serde_json::Map::new()),
-    };
-    if !args_value.is_object() {
-        return Err(AppError::new("--args must be a JSON object"));
-    }
+    let args_value: Value = read_args_value(cli)?;
 
     prepare_connection_config(&cli.global.config_path, &connection_name)?;
     let configs = load_config_for_connection(&cli.global.config_path, &connection_name)?;

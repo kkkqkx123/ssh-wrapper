@@ -321,7 +321,7 @@ pub struct ToolCli {
     pub global: GlobalArgs,
     pub action: ToolAction,
     pub connection_name: Option<String>,
-    pub args_json: Option<String>,
+    pub args_stdin: bool,
     pub json: bool,
     pub dry_run: bool,
     pub timeout_ms: Option<u64>,
@@ -339,7 +339,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
     let mut timeout_ms = None;
     let mut max_output_bytes = None;
     let mut connection_name = None;
-    let mut args_json = None;
+    let mut args_stdin = false;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut iter = argv.into_iter();
@@ -363,11 +363,8 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
                         .ok_or_else(|| AppError::new("--conn is missing value"))?,
                 );
             }
-            "--args" => {
-                args_json = Some(
-                    iter.next()
-                        .ok_or_else(|| AppError::new("--args is missing JSON value"))?,
-                );
+            "--args-stdin" => {
+                args_stdin = true;
             }
             "--timeout" | "-t" => {
                 let value = iter
@@ -410,7 +407,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
             global,
             action: ToolAction::List,
             connection_name,
-            args_json,
+            args_stdin,
             json,
             dry_run,
             timeout_ms,
@@ -422,7 +419,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
         Some("list") => ToolAction::List,
         Some("run") => {
             let tool = positionals.get(1).cloned().ok_or_else(|| {
-                AppError::new("tool run requires a tool name: `tool run <tool> --conn <name> --args <json>`")
+                AppError::new("tool run requires a tool name: `tool run <tool> --conn <name> --args-stdin`")
             })?;
             if positionals.len() > 2 {
                 return Err(AppError::new(format!(
@@ -460,7 +457,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
         global,
         action,
         connection_name,
-        args_json,
+        args_stdin,
         json,
         dry_run,
         timeout_ms,
@@ -638,15 +635,14 @@ mod tests {
             "exec".into(),
             "--conn".into(),
             "box".into(),
-            "--args".into(),
-            "{\"command\":\"ls\"}".into(),
+            "--args-stdin".into(),
             "--json".into(),
             "--dry-run".into(),
         ])
         .unwrap();
         assert_eq!(cli.connection_name.as_deref(), Some("box"));
         assert!(cli.json && cli.dry_run);
-        assert_eq!(cli.args_json.as_deref(), Some("{\"command\":\"ls\"}"));
+        assert!(cli.args_stdin);
         match cli.action {
             ToolAction::Run { tool } => assert_eq!(tool, "exec"),
             _ => panic!("expected run action"),
@@ -660,13 +656,25 @@ mod tests {
             "exec".into(),
             "--conn".into(),
             "box".into(),
-            "--args".into(),
-            "{\"command\":\"ls\"}".into(),
+            "--args-stdin".into(),
             "--max-output-bytes".into(),
             "1024".into(),
         ])
         .unwrap();
         assert_eq!(cli.max_output_bytes, Some(1024));
+    }
+
+    #[test]
+    fn parse_tool_run_without_stdin_defaults_to_empty_args() {
+        let cli = parse_tool_args(vec![
+            "run".into(),
+            "exec".into(),
+            "--conn".into(),
+            "box".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(!cli.args_stdin);
     }
 
     #[test]

@@ -264,7 +264,7 @@ ssh-wrapper tool - Agent-callable remote tools over SSH (structured JSON).
 
 Usage:
   ssh-wrapper tool list [--json]
-  ssh-wrapper tool run <tool> --conn <name> --args '<json-object>' [--json] [--dry-run]
+  ssh-wrapper tool run <tool> --conn <name> --args-stdin [--json] [--dry-run]
                             [--timeout <ms>] [--max-output-bytes <n>] [--config <path>] [--no-cache]
   ssh-wrapper tool schema <tool>
 
@@ -275,7 +275,7 @@ Actions:
 
 Options:
   --conn, --connection -c  Connection name (required for run)
-  --args <json>            JSON object of tool arguments (required for run)
+  --args-stdin             Read the JSON argument object from stdin (empty input means an empty object)
   --json                   Emit structured JSON instead of human-readable text
   --dry-run                Validate tool + arguments without executing
   -t, --timeout <ms>       Overall timeout in milliseconds (default 30000)
@@ -304,9 +304,9 @@ Contract:
 
 Examples:
   ssh-wrapper tool list --json
-  ssh-wrapper tool run exec --conn myserver --args '{\"command\":\"uptime\"}' --json
-  ssh-wrapper tool run read_file --conn myserver --args '{\"path\":\"~/.bashrc\"}' --json
-  ssh-wrapper tool run exec --conn myserver --args '{\"command\":\"ls\"}' --dry-run
+  echo '{\"command\":\"uptime\"}' | ssh-wrapper tool run exec --conn myserver --args-stdin --json
+  echo '{\"path\":\"~/.bashrc\"}' | ssh-wrapper tool run read_file --conn myserver --args-stdin --json
+  echo '{\"command\":\"ls\"}' | ssh-wrapper tool run exec --conn myserver --args-stdin --dry-run
 ";
 
 const HELP_MCP_SERVE: &str = "\
