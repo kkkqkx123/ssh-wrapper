@@ -40,7 +40,7 @@ pub async fn execute_tool(
     if let Err(error) = ToolPolicy::check_invocation(connection, tool, args) {
         return ToolResult::fail(tool, error);
     }
-    if ctx.dry_run {
+    if ctx.dry_run && tool != "apply_patch" {
         return ToolResult::ok(tool).with_data(json!({
             "dryRun": true,
             "tool": tool,
@@ -90,7 +90,7 @@ pub async fn execute_tool_with_session(
     if let Err(error) = ToolPolicy::check_invocation(connection, tool, args) {
         return ToolResult::fail(tool, error);
     }
-    if ctx.dry_run {
+    if ctx.dry_run && tool != "apply_patch" {
         return ToolResult::ok(tool)
             .with_data(json!({
                 "dryRun": true,
@@ -224,9 +224,15 @@ async fn read_file_on_session(session: &Session, connection: &Connection, args: 
             let total = bytes.len();
             let truncated = max_bytes > 0 && total > max_bytes;
             let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
-            ToolResult::ok("read_file")
+            let mut result = ToolResult::ok("read_file")
                 .with_data(json!({"path": path, "bytes": total, "truncated": truncated, "content": String::from_utf8_lossy(slice).to_string()}))
-                .with_truncated(truncated)
+                .with_truncated(truncated);
+            if truncated {
+                if let Some(spill) = crate::utils::spill_bytes_to_temp("ssh-wrapper-tool", &bytes) {
+                    result = result.with_output_path(spill.to_string_lossy().to_string());
+                }
+            }
+            result
         }
         Err(error) => ToolResult::fail("read_file", ToolError::new(ErrorCode::NotFound, format!("failed to read {path}: {error}"))),
     }
@@ -554,14 +560,20 @@ async fn read_file_tool(
             let truncated = max_bytes > 0 && total > max_bytes;
             let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
             let content = String::from_utf8_lossy(slice).to_string();
-            ToolResult::ok("read_file")
+            let mut result = ToolResult::ok("read_file")
                 .with_data(json!({
                     "path": path,
                     "bytes": total,
                     "truncated": truncated,
                     "content": content,
                 }))
-                .with_truncated(truncated)
+                .with_truncated(truncated);
+            if truncated {
+                if let Some(spill) = crate::utils::spill_bytes_to_temp("ssh-wrapper-tool", &bytes) {
+                    result = result.with_output_path(spill.to_string_lossy().to_string());
+                }
+            }
+            result
         }
         Err(error) => ToolResult::fail(
             "read_file",

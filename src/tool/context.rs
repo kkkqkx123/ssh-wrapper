@@ -23,4 +23,11 @@ impl ToolContext {
         self.dry_run = dry_run;
         self
     }
+
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        if max_output_bytes > 0 {
+            self.max_output_bytes = max_output_bytes;
+        }
+        self
+    }
 }

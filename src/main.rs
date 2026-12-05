@@ -265,11 +265,13 @@ ssh-wrapper tool - Agent-callable remote tools over SSH (structured JSON).
 Usage:
   ssh-wrapper tool list [--json]
   ssh-wrapper tool run <tool> --conn <name> --args '<json-object>' [--json] [--dry-run]
-                            [--timeout <ms>] [--config <path>] [--no-cache]
+                            [--timeout <ms>] [--max-output-bytes <n>] [--config <path>] [--no-cache]
+  ssh-wrapper tool schema <tool>
 
 Actions:
   list                     List built-in tools and their JSON input schema
   run <tool>               Execute one tool on the remote host
+  schema <tool>            Print the JSON input schema of one tool
 
 Options:
   --conn, --connection -c  Connection name (required for run)
@@ -277,6 +279,7 @@ Options:
   --json                   Emit structured JSON instead of human-readable text
   --dry-run                Validate tool + arguments without executing
   -t, --timeout <ms>       Overall timeout in milliseconds (default 30000)
+  --max-output-bytes <n>   Retained output budget in bytes (default 1048576)
 
 Tools (see `tool list --json` for full schemas):
   exec        Run a shell command (execute)
@@ -295,7 +298,9 @@ Contract:
   `tool run` exits 0 whenever the invocation itself succeeds, even if the tool
   fails; success/failure is reported in the JSON `success` field. The JSON shape
   is a ToolResult: {success, tool, exitCode, stdout, stderr, data, error,
-  durationMs, truncated, retryCount, outputPath?}.
+  durationMs, truncated, retryCount, outputPath?}. `stdout`/`stderr` are always
+  present. Tools are fail-closed: a connection without an explicit
+  `toolAllowlist` entry denies every tool run.
 
 Examples:
   ssh-wrapper tool list --json
@@ -314,7 +319,7 @@ Usage:
 
 Options:
   --transport <mode>       stdio (default) or http (streamable HTTP on /mcp)
-  --host <host>            HTTP bind host (default 127.0.0.1, http mode only)
+  --host <host>            HTTP bind host (default 127.0.0.1, http mode only, loopback only)
   --port <port>            HTTP bind port (default 9100, http mode only)
   --profile <profile>      readonly (default) exposes read tools only;
                            full exposes all tools subject to --allow-tools
@@ -322,7 +327,8 @@ Options:
                            the profile (default: profile set)
 
 Notes:
-  - The MCP surface reuses the same tool registry as `tool list/run`.
+  - The MCP surface derives from the same tool table as `tool list/run`.
+  - HTTP binds loopback only and requires a loopback Host header.
   - Protocol frames own stdout in stdio mode; logs go to stderr.
 ";
 

@@ -313,6 +313,7 @@ pub fn resolve_execute_command(
 pub enum ToolAction {
     List,
     Run { tool: String },
+    Schema { tool: String },
 }
 
 #[derive(Debug)]
@@ -324,6 +325,7 @@ pub struct ToolCli {
     pub json: bool,
     pub dry_run: bool,
     pub timeout_ms: Option<u64>,
+    pub max_output_bytes: Option<usize>,
 }
 
 pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
@@ -335,6 +337,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
     let mut json = false;
     let mut dry_run = false;
     let mut timeout_ms = None;
+    let mut max_output_bytes = None;
     let mut connection_name = None;
     let mut args_json = None;
     let mut positionals: Vec<String> = Vec::new();
@@ -375,6 +378,16 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
                     "timeout must be a positive integer value in milliseconds",
                 )?);
             }
+            "--max-output-bytes" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| AppError::new("--max-output-bytes is missing value"))?;
+                let parsed = normalize_positive_u64(
+                    &value,
+                    "max-output-bytes must be a positive integer byte count",
+                )?;
+                max_output_bytes = Some(parsed as usize);
+            }
             other if other.starts_with("--") => {
                 return Err(AppError::new(format!("Unsupported parameters: {other}")));
             }
@@ -401,6 +414,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
             json,
             dry_run,
             timeout_ms,
+            max_output_bytes,
         });
     }
 
@@ -417,6 +431,18 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
                 )));
             }
             ToolAction::Run { tool }
+        }
+        Some("schema") => {
+            let tool = positionals.get(1).cloned().ok_or_else(|| {
+                AppError::new("tool schema requires a tool name: `tool schema <tool> --json`")
+            })?;
+            if positionals.len() > 2 {
+                return Err(AppError::new(format!(
+                    "There are redundant location parameters: {}",
+                    positionals[2..].join(" ")
+                )));
+            }
+            ToolAction::Schema { tool }
         }
         Some(other) => {
             return Err(AppError::new(format!(
@@ -438,6 +464,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
         json,
         dry_run,
         timeout_ms,
+        max_output_bytes,
     })
 }
 
@@ -623,6 +650,31 @@ mod tests {
         match cli.action {
             ToolAction::Run { tool } => assert_eq!(tool, "exec"),
             _ => panic!("expected run action"),
+        }
+    }
+
+    #[test]
+    fn parse_tool_run_accepts_output_budget() {
+        let cli = parse_tool_args(vec![
+            "run".into(),
+            "exec".into(),
+            "--conn".into(),
+            "box".into(),
+            "--args".into(),
+            "{\"command\":\"ls\"}".into(),
+            "--max-output-bytes".into(),
+            "1024".into(),
+        ])
+        .unwrap();
+        assert_eq!(cli.max_output_bytes, Some(1024));
+    }
+
+    #[test]
+    fn parse_tool_schema_collects_tool_name() {
+        let cli = parse_tool_args(vec!["schema".into(), "exec".into()]).unwrap();
+        match cli.action {
+            ToolAction::Schema { tool } => assert_eq!(tool, "exec"),
+            _ => panic!("expected schema action"),
         }
     }
 

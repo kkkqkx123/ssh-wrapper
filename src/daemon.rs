@@ -42,6 +42,8 @@ pub struct DaemonRequest {
     pub pty: Option<bool>,
     pub tool: Option<String>,
     pub args: Option<serde_json::Value>,
+    pub dry_run: Option<bool>,
+    pub max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,6 +143,7 @@ pub fn request_daemon_transfer(parsed: &TransferArgs, operation: &str) -> AppRes
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn request_daemon_tool(
     config_path: &Path,
     connection_name: &str,
@@ -148,6 +151,8 @@ pub fn request_daemon_tool(
     args: &serde_json::Value,
     timeout_ms: u64,
     cache_ttl_ms: Option<u64>,
+    dry_run: bool,
+    max_output_bytes: Option<usize>,
 ) -> AppResult<serde_json::Value> {
     let resolved = path_absolute(config_path)?;
     let request = serde_json::json!({
@@ -159,6 +164,8 @@ pub fn request_daemon_tool(
         "args": args,
         "timeout": timeout_ms,
         "cacheTtlMs": cache_ttl_ms,
+        "dryRun": dry_run,
+        "maxOutputBytes": max_output_bytes,
     });
     let response = request_daemon(&resolved, &request)?;
     response.tool_result.ok_or_else(|| AppError::new("Daemon tool response is missing tool_result"))
@@ -696,11 +703,36 @@ fn handle_daemon_stream<S: Read + Write>(
         let tool = request.tool.clone().ok_or_else(|| AppError::new("Missing tool in tool request"))?;
         let args = request.args.clone().unwrap_or(serde_json::Value::Object(Default::default()));
         let timeout_ms = request.timeout.unwrap_or(30000);
-        let ctx = crate::tool::context::ToolContext::new();
+        let mut ctx = crate::tool::context::ToolContext::new();
+        if request.dry_run.unwrap_or(false) {
+            ctx = ctx.with_dry_run(true);
+        }
+        if let Some(budget) = request.max_output_bytes.filter(|value| *value > 0) {
+            ctx = ctx.with_max_output_bytes(budget);
+        }
+        if ctx.dry_run {
+            let dry_result = match state.run_with_timeout(timeout_ms, async { Ok::<_, AppError>(crate::tool::executor::execute_tool_with_session(&entry.session, &connection, &tool, &args, &ctx).await) }) {
+                Ok(result) => result,
+                Err(error) => crate::tool::result::ToolResult::fail(&tool, crate::tool::error::ToolError::new(crate::tool::error::ErrorCode::Timeout, error.to_string())),
+            };
+            crate::tool::result::log_tool_audit(&tool, &connection.name, &dry_result);
+            let value = serde_json::to_value(&dry_result)?;
+            entry.last_used_at = Instant::now();
+            state.connections.insert(key, entry);
+            return Ok(DaemonResponse { ok: true, message: None, stdout: None, tool_result: Some(value) });
+        }
         let tool_result = match state.run_with_timeout(timeout_ms, async { Ok::<_, AppError>(crate::tool::executor::execute_tool_with_session(&entry.session, &connection, &tool, &args, &ctx).await) }) {
             Ok(result) => result,
             Err(error) => crate::tool::result::ToolResult::fail(&tool, crate::tool::error::ToolError::new(crate::tool::error::ErrorCode::Timeout, error.to_string())),
         };
+        let timed_out = tool_result.error.as_ref().is_some_and(|item| item.code == crate::tool::error::ErrorCode::Timeout);
+        crate::tool::result::log_tool_audit(&tool, &connection.name, &tool_result);
+        if timed_out {
+            let _ = state.run_with_timeout(5000, async {
+                entry.session.disconnect(Disconnect::ByApplication, "", "English").await.map_err(|error| AppError::new(format!("Failed to disconnect timed out session: {error}")))
+            });
+            return Ok(DaemonResponse { ok: true, message: None, stdout: None, tool_result: Some(serde_json::to_value(&tool_result)?) });
+        }
         let value = serde_json::to_value(&tool_result)?;
         entry.last_used_at = Instant::now();
         state.connections.insert(key, entry);

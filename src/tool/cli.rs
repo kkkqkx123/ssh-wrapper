@@ -16,6 +16,7 @@ pub fn run(cli: ToolCli) -> AppResult<()> {
     match &cli.action {
         ToolAction::List => list_tools(cli.json),
         ToolAction::Run { tool } => run_tool(&cli, tool),
+        ToolAction::Schema { tool } => schema_tool(tool),
     }
 }
 
@@ -35,6 +36,14 @@ fn list_tools(json: bool) -> AppResult<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn schema_tool(tool: &str) -> AppResult<()> {
+    let Some(definition) = tool_definitions().into_iter().find(|item| item.name == tool) else {
+        return Err(AppError::new(format!("unknown tool: {tool}")));
+    };
+    println!("{}", serde_json::to_string_pretty(&definition.input_schema)?);
     Ok(())
 }
 
@@ -65,10 +74,11 @@ fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
     }
 
     if !cli.global.no_cache {
-        match crate::daemon::request_daemon_tool(&cli.global.config_path, &connection_name, tool, &args_value, timeout_ms, cli.global.cache_ttl_ms) {
+        match crate::daemon::request_daemon_tool(&cli.global.config_path, &connection_name, tool, &args_value, timeout_ms, cli.global.cache_ttl_ms, cli.dry_run, cli.max_output_bytes) {
             Ok(value) => {
                 let mut result: ToolResult = serde_json::from_value(value)?;
                 result.tool = tool.to_string();
+                crate::tool::result::log_tool_audit(tool, &connection_name, &result);
                 return emit(&result, cli.json);
             }
             Err(error) => {
@@ -77,8 +87,11 @@ fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
         }
     }
 
-    let context = ToolContext::new()
+    let mut context = ToolContext::new()
         .with_dry_run(cli.dry_run);
+    if let Some(budget) = cli.max_output_bytes {
+        context = context.with_max_output_bytes(budget);
+    }
     let host_key = HostKeyContext::for_connection(
         &cli.global.config_path,
         connection,
@@ -96,6 +109,7 @@ fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
         Err(error) => ToolResult::fail(tool, ToolError::new(ErrorCode::Timeout, error.to_string())),
     };
     result.tool = tool.to_string();
+    crate::tool::result::log_tool_audit(tool, &connection_name, &result);
 
     emit(&result, cli.json)
 }

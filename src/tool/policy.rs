@@ -5,10 +5,10 @@ use crate::tool::error::{ErrorCode, ToolError};
 
 /// Basic-framework authorization gate.
 ///
-/// The built-in tool set is the tool-name whitelist. Per-connection
-/// `toolAllowlist` / `toolDenylist` narrow it further, and
-/// `toolRemoteRoots` constrains remote paths for file-oriented tools.
-/// Shell-backed tools additionally pass their final command through the
+/// The built-in tool set is the tool-name whitelist. A connection enables
+/// tools by listing them in `toolAllowlist`; an empty allow list denies every
+/// tool. `toolDenylist` and `toolRemoteRoots` further restrict the allowed
+/// set. Shell-backed tools additionally pass their final command through the
 /// connection's `commandWhitelist` / `commandBlacklist` (regex).
 pub struct ToolPolicy;
 
@@ -19,17 +19,23 @@ impl ToolPolicy {
             .map_err(|error| ToolError::new(ErrorCode::PolicyDenied, error.to_string()))
     }
 
-    /// Tool-name / argument gate. Enforces per-connection allow/deny lists
-    /// and remote-root scoping for path-bearing arguments. Empty lists
-    /// mean unrestricted.
+    /// Tool-name / argument gate. An empty allow list denies every tool
+    /// (fail-closed); a non-empty allow list enables exactly its members.
+    /// Deny list and remote-root scoping apply on top of the allow list.
+    /// Empty lists otherwise mean unrestricted only when an allow list is
+    /// present; without an allow list nothing is allowed.
     pub fn check_invocation(
         connection: &Connection,
         tool: &str,
         args: &Value,
     ) -> Result<(), ToolError> {
-        if !connection.tool_allowlist.is_empty()
-            && !connection.tool_allowlist.iter().any(|item| item == tool)
-        {
+        if connection.tool_allowlist.is_empty() {
+            return Err(ToolError::new(
+                ErrorCode::PolicyDenied,
+                format!("tool '{tool}' is not enabled for this connection (empty toolAllowlist)"),
+            ));
+        }
+        if !connection.tool_allowlist.iter().any(|item| item == tool) {
             return Err(ToolError::new(
                 ErrorCode::PolicyDenied,
                 format!("tool '{tool}' is not in toolAllowlist"),
@@ -74,15 +80,25 @@ fn check_remote_roots(
     args: &Value,
 ) -> Result<(), ToolError> {
     for path in tool_path_args(tool, args) {
-        if path == "." || path.is_empty() {
+        if path.is_empty() {
             continue;
         }
-        if !path.starts_with('/') && !path.starts_with("~/") && path != "~" {
-            continue;
+        let is_absolute = path.starts_with('/');
+        let is_home = path == "~" || path.starts_with("~/");
+        if !is_absolute && !is_home {
+            return Err(ToolError::new(
+                ErrorCode::PolicyDenied,
+                format!("remote path '{path}' must be absolute or home-relative when toolRemoteRoots is configured"),
+            ));
+        }
+        if path == "." || path == "~" {
+            return Err(ToolError::new(
+                ErrorCode::PolicyDenied,
+                format!("remote path '{path}' is not under toolRemoteRoots"),
+            ));
         }
         let allowed = connection.tool_remote_roots.iter().any(|root| {
-            let root = root.trim_end_matches('/');
-            path == root || path.starts_with(&format!("{root}/"))
+            path_under_root(&path, root)
         });
         if !allowed {
             return Err(ToolError::new(
@@ -92,6 +108,53 @@ fn check_remote_roots(
         }
     }
     Ok(())
+}
+
+fn path_under_root(path: &str, root: &str) -> bool {
+    let Some(normal_path) = normalize_remote_path_str(path) else {
+        return false;
+    };
+    let Some(normal_root) = normalize_remote_path_str(root) else {
+        return false;
+    };
+    if normal_path == normal_root {
+        return true;
+    }
+    let prefix = if normal_root.ends_with('/') {
+        normal_root
+    } else {
+        format!("{normal_root}/")
+    };
+    normal_path.starts_with(&prefix)
+}
+
+fn normalize_remote_path_str(value: &str) -> Option<String> {
+    if value == "~" {
+        return Some("~".to_string());
+    }
+    let (prefix, rest) = if let Some(rest) = value.strip_prefix("~/") {
+        ("~/", rest)
+    } else {
+        ("/", value.strip_prefix('/')?)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if prefix == "~/" {
+        Some(format!("~/{joined}"))
+    } else if joined.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{joined}"))
+    }
 }
 
 #[cfg(test)]
@@ -110,21 +173,27 @@ mod tests {
     #[test]
     fn allow_and_deny_lists_gate_tool_names() {
         let mut conn = test_connection();
-        assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "/tmp/x"})).is_ok());
+        assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "/tmp/x"})).is_err());
         conn.tool_allowlist = vec!["read_file".to_string()];
         assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "/tmp/x"})).is_ok());
         assert!(ToolPolicy::check_invocation(&conn, "exec", &json!({"command": "ls"})).is_err());
-        conn.tool_allowlist.clear();
+        conn.tool_allowlist = vec!["read_file".to_string(), "exec".to_string()];
         conn.tool_denylist = vec!["exec".to_string()];
         assert!(ToolPolicy::check_invocation(&conn, "exec", &json!({"command": "ls"})).is_err());
+        assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "/tmp/x"})).is_ok());
     }
 
     #[test]
     fn remote_roots_confine_absolute_paths() {
         let mut conn = test_connection();
+        conn.tool_allowlist = vec!["read_file".to_string(), "grep".to_string(), "exec".to_string()];
         conn.tool_remote_roots = vec!["/data/repo".to_string()];
         assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "/data/repo/src/main.rs"})).is_ok());
         assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "/etc/passwd"})).is_err());
+        assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "/data/repo/../etc/passwd"})).is_err());
+        assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "src/main.rs"})).is_err());
+        assert!(ToolPolicy::check_invocation(&conn, "read_file", &json!({"path": "."})).is_err());
         assert!(ToolPolicy::check_invocation(&conn, "grep", &json!({"pattern": "x"})).is_ok());
+        assert!(ToolPolicy::check_invocation(&conn, "exec", &json!({"command": "ls", "directory": "relative/dir"})).is_err());
     }
 }

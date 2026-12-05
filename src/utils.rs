@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// after this age. Kept deliberately larger than the default lease TTL so a slow
 /// but still-lived transfer is never treated as garbage.
 pub const REMOTE_SCRATCH_TTL_MS: u64 = 6 * 60 * 60 * 1000;
-/// Local `ssh-wrapper-bundle-*` temp dirs left by crashed runs.
+/// Local temp dirs and tool spill files left by crashed runs.
 pub const LOCAL_TEMP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub fn now_ms() -> u64 {
@@ -258,9 +258,12 @@ pub fn sanitize_component(value: &str) -> String {
 }
 
 /// True when `name` belongs to this tool's scratch namespace. Business files
-/// are deliberately never matched.
+/// are deliberately never matched. Covers bundle staging dirs and tool output
+/// spill files so one sweeper reclaims both.
 pub fn is_scratch_name(name: &str) -> bool {
     name.starts_with("ssh-wrapper-bundle-")
+        || name.starts_with("ssh-wrapper-exec-")
+        || name.starts_with("ssh-wrapper-tool-")
 }
 
 /// Pure staleness predicate used by the local temp sweeper and tests.
@@ -268,8 +271,9 @@ pub fn is_stale_scratch(name: &str, mtime_ms: u64, now_ms: u64, ttl_ms: u64) -> 
     is_scratch_name(name) && now_ms.saturating_sub(mtime_ms) > ttl_ms
 }
 
-/// Best-effort removal of `ssh-wrapper-bundle-*` temp dirs older than `ttl_ms`.
-/// Returns the number of directories removed.
+/// Best-effort removal of stale local temp entries older than `ttl_ms`.
+/// Returns the number of entries removed. Handles bundle staging dirs and
+/// tool spill files alike.
 pub fn sweep_stale_local_temp_dirs(now: u64, ttl_ms: u64) -> usize {
     let root = env::temp_dir();
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -296,6 +300,18 @@ pub fn sweep_stale_local_temp_dirs(now: u64, ttl_ms: u64) -> usize {
         }
     }
     removed
+}
+
+/// Write `bytes` to a uniquely named temp file for truncated tool output.
+/// Returns the file path on success. Callers expose the path in the result
+/// envelope so agents can read the full content back. Files are reclaimed by
+/// the stale temp sweeper after the local temp TTL.
+pub fn spill_bytes_to_temp(prefix: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    let path = std::env::temp_dir().join(format!("{prefix}-{}.log", unique_tmp_tag()));
+    match std::fs::write(&path, bytes) {
+        Ok(()) => Some(path),
+        Err(_) => None,
+    }
 }
 
 pub fn run_with_timeout<T, F>(timeout_ms: u64, future: F) -> AppResult<T>
@@ -670,6 +686,8 @@ mod tests {
     #[test]
     fn scratch_predicate_only_matches_our_namespace() {
         assert!(is_scratch_name("ssh-wrapper-bundle-123-456"));
+        assert!(is_scratch_name("ssh-wrapper-exec-1.2.3.log"));
+        assert!(is_scratch_name("ssh-wrapper-tool-1.2.3.log"));
         assert!(!is_scratch_name("bundle-123"));
         assert!(is_stale_scratch("ssh-wrapper-bundle-1", 1_000, 2_000, 500));
         assert!(!is_stale_scratch("ssh-wrapper-bundle-1", 1_000, 1_400, 500));

@@ -4,20 +4,16 @@ use std::sync::Arc;
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
-    handler::server::router::tool::ToolRouter,
-    handler::server::tool::ToolCallContext,
-    handler::server::wrapper::Parameters,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
-    tool, tool_router,
 };
-use schemars::JsonSchema;
-use serde::Deserialize;
 
 use crate::mcp::profile::{self, McpProfile};
+use crate::tool::definition::{ToolDefinition, tool_definitions};
 
 fn tool_failure(code: &str, message: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(
@@ -29,85 +25,84 @@ fn tool_success(value: serde_json::Value) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(value.to_string())])
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ExecArgs {
-    connection: String,
-    command: String,
-    directory: Option<String>,
-    pty: Option<bool>,
-    timeout_ms: Option<u64>,
+fn mcp_input_schema(
+    definition: &ToolDefinition,
+) -> Arc<rmcp::model::JsonObject> {
+    let mut schema = definition.input_schema.clone();
+    let Some(object) = schema.as_object_mut() else {
+        return Arc::new(rmcp::model::object(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "connection": { "type": "string", "description": "Connection name defined in the config" }
+            },
+            "required": ["connection"],
+            "additionalProperties": false,
+        })));
+    };
+    let mut properties = object
+        .get("properties")
+        .and_then(|value| value.as_object())
+        .cloned()
+        .unwrap_or_default();
+    properties.insert(
+        "connection".to_string(),
+        serde_json::json!({ "type": "string", "description": "Connection name defined in the config" }),
+    );
+    object.insert(
+        "properties".to_string(),
+        serde_json::Value::Object(properties),
+    );
+    let mut required: Vec<serde_json::Value> = object
+        .get("required")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if !required.iter().any(|item| item.as_str() == Some("connection")) {
+        required.push(serde_json::Value::String("connection".to_string()));
+    }
+    object.insert("required".to_string(), serde_json::Value::Array(required));
+    object.insert(
+        "additionalProperties".to_string(),
+        serde_json::Value::Bool(false),
+    );
+    match schema {
+        serde_json::Value::Object(map) => Arc::new(map),
+        _ => Arc::new(rmcp::model::JsonObject::new()),
+    }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ReadFileArgs {
-    connection: String,
-    path: String,
-    max_bytes: Option<u64>,
+fn mcp_tool(definition: &ToolDefinition) -> Tool {
+    let read_only = matches!(
+        definition.risk_level,
+        crate::tool::definition::ToolRiskLevel::ReadOnly
+    );
+    let annotations = ToolAnnotations::new()
+        .read_only(read_only)
+        .destructive(!read_only)
+        .open_world(false);
+    Tool::new(
+        definition.name,
+        definition.description,
+        mcp_input_schema(definition),
+    )
+    .with_annotations(annotations)
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct WriteFileArgs {
-    connection: String,
-    path: String,
-    content: String,
-    create_dirs: Option<bool>,
+fn all_mcp_tools() -> Vec<Tool> {
+    tool_definitions().iter().map(mcp_tool).collect()
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ListDirArgs {
-    connection: String,
-    path: String,
-    recursive: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct StatArgs {
-    connection: String,
-    path: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct RemoveArgs {
-    connection: String,
-    path: String,
-    recursive: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct GrepArgs {
-    connection: String,
-    pattern: String,
-    path: Option<String>,
-    glob: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct GlobArgs {
-    connection: String,
-    pattern: String,
-    path: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct UploadArgs {
-    connection: String,
-    local_path: String,
-    remote_path: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct DownloadArgs {
-    connection: String,
-    remote_path: String,
-    local_path: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ApplyPatchArgs {
-    connection: String,
-    path: String,
-    patch: String,
-    strip: Option<u64>,
+fn default_timeout_ms(tool: &str, args: &serde_json::Value) -> u64 {
+    if let Some(value) = args.get("timeout_ms").and_then(|item| item.as_u64()) {
+        if value > 0 {
+            return value;
+        }
+    }
+    match tool {
+        "upload" | "download" => 120_000,
+        "apply_patch" => 60_000,
+        _ => 30_000,
+    }
 }
 
 #[derive(Clone)]
@@ -115,11 +110,8 @@ pub struct McpServerHandler {
     config_path: PathBuf,
     allowed_tools: Arc<BTreeSet<String>>,
     profile: McpProfile,
-    #[allow(dead_code)]
-    tool_router: ToolRouter<McpServerHandler>,
 }
 
-#[tool_router]
 impl McpServerHandler {
     pub fn new(
         config_path: PathBuf,
@@ -131,18 +123,7 @@ impl McpServerHandler {
             config_path,
             allowed_tools: Arc::new(allowed),
             profile,
-            tool_router: Self::tool_router(),
         }
-    }
-
-    fn ensure_allowed(&self, name: &str) -> Option<CallToolResult> {
-        if !profile::is_allowed(&self.allowed_tools, name) {
-            return Some(tool_failure(
-                "tool_disabled",
-                format!("tool '{name}' is disabled by the active profile or configuration"),
-            ));
-        }
-        None
     }
 
     async fn run_remote_tool(
@@ -187,151 +168,17 @@ impl McpServerHandler {
                 ),
             ),
         };
-        tool_success(serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null))
-    }
-
-    #[tool(description = "Run a shell command on the remote host and return structured output.")]
-    async fn exec(&self, Parameters(args): Parameters<ExecArgs>) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("exec") {
-            return Ok(err);
+        crate::tool::result::log_tool_audit(
+            tool,
+            connection_name,
+            &outcome,
+        );
+        let payload = serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null);
+        if outcome.success {
+            tool_success(payload)
+        } else {
+            CallToolResult::error(vec![ContentBlock::text(payload.to_string())])
         }
-        let timeout_ms = args.timeout_ms.unwrap_or(30_000);
-        let value = serde_json::json!({
-            "command": args.command,
-            "directory": args.directory,
-            "pty": args.pty,
-            "timeout_ms": timeout_ms,
-        });
-        Ok(self.run_remote_tool("exec", &args.connection, value, timeout_ms).await)
-    }
-
-    #[tool(description = "Read a remote file and return its contents.")]
-    async fn read_file(
-        &self,
-        Parameters(args): Parameters<ReadFileArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("read_file") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({ "path": args.path, "max_bytes": args.max_bytes });
-        Ok(self.run_remote_tool("read_file", &args.connection, value, 30_000).await)
-    }
-
-    #[tool(description = "Write text content to a remote file.")]
-    async fn write_file(
-        &self,
-        Parameters(args): Parameters<WriteFileArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("write_file") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({
-            "path": args.path,
-            "content": args.content,
-            "create_dirs": args.create_dirs,
-        });
-        Ok(self.run_remote_tool("write_file", &args.connection, value, 30_000).await)
-    }
-
-    #[tool(description = "List entries of a remote directory.")]
-    async fn list_dir(
-        &self,
-        Parameters(args): Parameters<ListDirArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("list_dir") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({ "path": args.path, "recursive": args.recursive });
-        Ok(self.run_remote_tool("list_dir", &args.connection, value, 30_000).await)
-    }
-
-    #[tool(description = "Return metadata for a remote path.")]
-    async fn stat(&self, Parameters(args): Parameters<StatArgs>) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("stat") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({ "path": args.path });
-        Ok(self.run_remote_tool("stat", &args.connection, value, 30_000).await)
-    }
-
-    #[tool(description = "Remove a remote file or directory.")]
-    async fn remove(
-        &self,
-        Parameters(args): Parameters<RemoveArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("remove") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({ "path": args.path, "recursive": args.recursive });
-        Ok(self.run_remote_tool("remove", &args.connection, value, 30_000).await)
-    }
-
-    #[tool(description = "Search remote files for a pattern with grep -rn.")]
-    async fn grep(&self, Parameters(args): Parameters<GrepArgs>) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("grep") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({
-            "pattern": args.pattern,
-            "path": args.path,
-            "glob": args.glob,
-        });
-        Ok(self.run_remote_tool("grep", &args.connection, value, 30_000).await)
-    }
-
-    #[tool(description = "Find remote files by name pattern with find -name.")]
-    async fn glob(&self, Parameters(args): Parameters<GlobArgs>) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("glob") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({ "pattern": args.pattern, "path": args.path });
-        Ok(self.run_remote_tool("glob", &args.connection, value, 30_000).await)
-    }
-
-    #[tool(description = "Upload a local file or directory to the remote host.")]
-    async fn upload(
-        &self,
-        Parameters(args): Parameters<UploadArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("upload") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({
-            "local_path": args.local_path,
-            "remote_path": args.remote_path,
-        });
-        Ok(self.run_remote_tool("upload", &args.connection, value, 120_000).await)
-    }
-
-    #[tool(description = "Download a remote file or directory to the local machine.")]
-    async fn download(
-        &self,
-        Parameters(args): Parameters<DownloadArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("download") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({
-            "remote_path": args.remote_path,
-            "local_path": args.local_path,
-        });
-        Ok(self.run_remote_tool("download", &args.connection, value, 120_000).await)
-    }
-
-    #[tool(description = "Apply a unified diff to the remote host with patch -p.")]
-    async fn apply_patch(
-        &self,
-        Parameters(args): Parameters<ApplyPatchArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        if let Some(err) = self.ensure_allowed("apply_patch") {
-            return Ok(err);
-        }
-        let value = serde_json::json!({
-            "path": args.path,
-            "patch": args.patch,
-            "strip": args.strip,
-        });
-        Ok(self.run_remote_tool("apply_patch", &args.connection, value, 60_000).await)
     }
 }
 
@@ -354,7 +201,7 @@ impl ServerHandler for McpServerHandler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let tool = request.name.to_string();
         if !profile::is_allowed(&self.allowed_tools, &tool) {
@@ -363,8 +210,35 @@ impl ServerHandler for McpServerHandler {
                 format!("tool '{tool}' is disabled by the active profile or configuration"),
             )));
         }
-        let tcc = ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        if crate::tool::definition::find_tool(&tool).is_none() {
+            return Ok(CallToolResponse::Complete(tool_failure(
+                "not_found",
+                format!("unknown tool: {tool}"),
+            )));
+        }
+        let mut args_value = request
+            .arguments
+            .map(serde_json::Value::Object)
+            .unwrap_or(serde_json::Value::Object(Default::default()));
+        let connection_name = args_value
+            .get("connection")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if connection_name.is_empty() {
+            return Ok(CallToolResponse::Complete(tool_failure(
+                "param_invalid",
+                "missing required parameter 'connection'".to_string(),
+            )));
+        }
+        if let Some(object) = args_value.as_object_mut() {
+            object.remove("connection");
+        }
+        let timeout_ms = default_timeout_ms(&tool, &args_value);
+        let result = self
+            .run_remote_tool(&tool, &connection_name, args_value, timeout_ms)
+            .await;
+        Ok(CallToolResponse::Complete(result))
     }
 
     async fn list_tools(
@@ -372,20 +246,18 @@ impl ServerHandler for McpServerHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools: Vec<rmcp::model::Tool> = self
-            .tool_router
-            .list_all()
+        let tools: Vec<Tool> = all_mcp_tools()
             .into_iter()
             .filter(|tool| profile::is_allowed(&self.allowed_tools, tool.name.as_ref()))
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
 
-    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+    fn get_tool(&self, name: &str) -> Option<Tool> {
         if !profile::is_allowed(&self.allowed_tools, name) {
             return None;
         }
-        self.tool_router.get(name).cloned()
+        crate::tool::definition::find_tool(name).map(|definition| mcp_tool(&definition))
     }
 }
 
@@ -394,17 +266,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capability_table_key_set_matches_router() {
-        let router_names: BTreeSet<String> = McpServerHandler::tool_router()
-            .list_all()
-            .iter()
-            .map(|tool| tool.name.to_string())
-            .collect();
-        let table_names: BTreeSet<String> = profile::TOOL_CAPABILITIES
-            .iter()
-            .map(|(name, _)| (*name).to_string())
-            .collect();
-        assert_eq!(router_names, table_names);
+    fn mcp_tools_match_cli_definitions() {
+        let definitions = tool_definitions();
+        let tools = all_mcp_tools();
+        assert_eq!(definitions.len(), tools.len());
+        for definition in &definitions {
+            let tool = tools.iter().find(|item| item.name.as_ref() == definition.name).expect("mcp tool missing");
+            assert_eq!(tool.description.as_deref(), Some(definition.description));
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            assert_eq!(schema.get("type"), Some(&serde_json::json!("object")));
+            let required = schema.get("required").and_then(|value| value.as_array()).expect("required present");
+            assert!(required.iter().any(|item| item.as_str() == Some("connection")));
+            assert!(required.iter().any(|item| item.as_str().is_some_and(|name| name != "connection")));
+        }
+    }
+
+    #[test]
+    fn mcp_schema_injects_connection_without_dropping_tool_params() {
+        let definition = crate::tool::definition::find_tool("exec").expect("exec defined");
+        let schema = serde_json::Value::Object((*mcp_input_schema(&definition)).clone());
+        let properties = schema.get("properties").and_then(|value| value.as_object()).expect("properties present");
+        assert!(properties.contains_key("connection"));
+        assert!(properties.contains_key("command"));
     }
 
     #[test]
@@ -414,8 +297,20 @@ mod tests {
             McpProfile::ReadOnly,
             None,
         );
-        assert!(handler.tool_router.has_route("read_file"));
         assert!(profile::is_allowed(&handler.allowed_tools, "read_file"));
         assert!(!profile::is_allowed(&handler.allowed_tools, "exec"));
+        assert!(handler.get_tool("read_file").is_some());
+        assert!(handler.get_tool("exec").is_none());
+    }
+
+    #[test]
+    fn default_timeouts_follow_tool_kind() {
+        let empty = serde_json::json!({});
+        assert_eq!(default_timeout_ms("exec", &empty), 30_000);
+        assert_eq!(default_timeout_ms("upload", &empty), 120_000);
+        assert_eq!(default_timeout_ms("download", &empty), 120_000);
+        assert_eq!(default_timeout_ms("apply_patch", &empty), 60_000);
+        let with_override = serde_json::json!({ "timeout_ms": 5000 });
+        assert_eq!(default_timeout_ms("exec", &with_override), 5000);
     }
 }
