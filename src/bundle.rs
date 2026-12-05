@@ -2,7 +2,9 @@ use crate::config::Connection;
 use crate::error::{AppError, AppResult};
 use crate::manifest::{self, Manifest, PathFilter, MANIFEST_FILE};
 use crate::ssh::execute_remote_command_with_session_async;
-use crate::utils::{ensure_remote_relative, format_bytes, sftp_path, shell_remote_path};
+use crate::utils::{
+    ensure_remote_relative, format_bytes, sftp_path, shell_remote_path, REMOTE_SCRATCH_TTL_MS,
+};
 use russh::client;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -375,6 +377,7 @@ pub async fn deploy(
         &format!("mkdir -p {}", shell_remote_path(staging_dir)),
     )
     .await?;
+    cleanup_staging_scratch(session, connection, staging_dir, keep_prev).await;
     crate::transfer::upload_file_with_sftp_async(
         &sftp,
         connection,
@@ -457,21 +460,13 @@ pub async fn deploy(
 
     if let Some(info) = &built.build_info {
         let info_remote = format!("{}/{}", root, BUILD_INFO_FILE);
-        crate::transfer::upload_bytes_with_sftp_async(
-            &sftp,
-            info.as_bytes(),
-            &sftp_path(&info_remote),
-        )
-        .await?;
+        crate::transfer::upload_bytes_atomic(&sftp, info.as_bytes(), &sftp_path(&info_remote))
+            .await?;
     }
     let manifest_remote = format!("{}/{}", root, MANIFEST_FILE);
     let manifest_bytes = built.manifest.to_bytes()?;
-    crate::transfer::upload_bytes_with_sftp_async(
-        &sftp,
-        &manifest_bytes,
-        &sftp_path(&manifest_remote),
-    )
-    .await?;
+    crate::transfer::upload_bytes_atomic(&sftp, &manifest_bytes, &sftp_path(&manifest_remote))
+        .await?;
     let _ = sftp.close().await;
 
     if opts.keep_packages > 0 {
@@ -518,6 +513,29 @@ pub async fn deploy(
         strategy: opts.strategy.clone(),
         remote_root: root.to_string(),
     })
+}
+
+/// Best-effort reclamation of staging dirs left behind by a crashed deploy.
+/// Runs before the current deploy creates its own `.ssh-wrapper-new.<sha>` dir,
+/// and only touches dirs older than `REMOTE_SCRATCH_TTL_MS`.
+async fn cleanup_staging_scratch(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    staging_dir: &str,
+    keep_prev: bool,
+) {
+    let ttl_minutes = (REMOTE_SCRATCH_TTL_MS / 60_000).max(1);
+    let mut name_expr = String::from("-name '.ssh-wrapper-new.*'");
+    if !keep_prev {
+        name_expr.push_str(" -o -name '.ssh-wrapper-prev.*'");
+    }
+    let command = format!(
+        "set +e; find {staging} -maxdepth 1 -type d \\( {names} \\) -mmin +{ttl} -exec rm -rf {{}} + 2>/dev/null; true",
+        staging = shell_remote_path(staging_dir),
+        names = name_expr,
+        ttl = ttl_minutes
+    );
+    let _ = execute_remote_command_with_session_async(session, connection, &command, false).await;
 }
 
 fn build_overlay_script(opts: &BundleOptions, root: &str, package_remote: &str) -> String {

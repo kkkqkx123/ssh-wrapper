@@ -301,8 +301,10 @@ Examples:
 
 fn main() {
     if let Err(error) = run(env::args().skip(1).collect()) {
-        eprintln!("{}", error);
-        std::process::exit(1);
+        if !error.is_suppressed() {
+            eprintln!("{}", error);
+        }
+        std::process::exit(error.exit_code());
     }
 }
 

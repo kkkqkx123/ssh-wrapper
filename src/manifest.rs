@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub const MANIFEST_FILE: &str = ".ssh-wrapper-sync.json";
 const MANIFEST_VERSION: u8 = 1;
@@ -99,10 +99,7 @@ impl ManifestDiff {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    crate::utils::now_ms()
 }
 
 #[derive(Debug, Clone)]

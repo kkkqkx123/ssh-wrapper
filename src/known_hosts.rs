@@ -97,6 +97,8 @@ pub fn verify_host_key(context: &HostKeyContext, fingerprint: &str) -> AppResult
     if context.skip {
         return Ok(());
     }
+    let lock_path = context.store_path.with_extension("lock");
+    let _lock = crate::utils::FileLockGuard::acquire_blocking(&lock_path)?;
     let mut store = load_store(&context.store_path)?;
     match store.entries.get(&context.address) {
         Some(entry) if entry.fingerprint == fingerprint => Ok(()),

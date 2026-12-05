@@ -274,6 +274,38 @@ pub async fn upload_bytes_with_sftp_async(
     Ok(())
 }
 
+/// Per-process/per-tick temp name so two writers never share the same scratch
+/// file. `remote_path` is already an SFTP path (see `utils::sftp_path`).
+pub fn unique_remote_temp_path(remote_path: &str) -> String {
+    format!("{}.{}.tmp", remote_path, crate::utils::unique_tmp_tag())
+}
+
+/// Atomic byte upload: write a unique temp file, then rename into place. Falls
+/// back to remove+rename for servers without POSIX overwrite-rename.
+pub async fn upload_bytes_atomic(
+    sftp: &SftpSession,
+    bytes: &[u8],
+    remote_path: &str,
+) -> AppResult<()> {
+    let temp_path = unique_remote_temp_path(remote_path);
+    upload_bytes_with_sftp_async(sftp, bytes, &temp_path).await?;
+    if let Err(error) = sftp
+        .rename(temp_path.clone(), remote_path.to_string())
+        .await
+    {
+        let _ = sftp.remove_file(remote_path.to_string()).await;
+        sftp.rename(temp_path.clone(), remote_path.to_string())
+            .await
+            .map_err(|retry_error| {
+                AppError::new(format!(
+                    "Failed to finalize remote file {} -> {}: {} (rename: {})",
+                    temp_path, remote_path, retry_error, error
+                ))
+            })?;
+    }
+    Ok(())
+}
+
 // --- download ---
 
 pub async fn download_file_with_session_async(
@@ -526,4 +558,25 @@ pub fn download_file(
         local_path,
         host_key,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_paths_stay_stable_across_processes() {
+        assert_eq!(temporary_remote_path("/data/x"), "/data/x.part");
+        assert_eq!(temporary_remote_meta_path("/data/x"), "/data/x.part.meta");
+    }
+
+    #[test]
+    fn atomic_temp_paths_are_unique_and_pid_tagged() {
+        let first = unique_remote_temp_path("/data/manifest.json");
+        let second = unique_remote_temp_path("/data/manifest.json");
+        assert!(first.starts_with("/data/manifest.json."));
+        assert!(first.ends_with(".tmp"));
+        assert!(first.contains(&std::process::id().to_string()));
+        assert_ne!(first, second);
+    }
 }

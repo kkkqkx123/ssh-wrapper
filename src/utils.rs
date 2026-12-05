@@ -1,10 +1,41 @@
 use crate::error::{AppError, AppResult};
 use sha2::{Digest, Sha256};
 use std::env;
+use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Stale remote scratch (manifest tmp, `.part*`, staging dirs) is only reclaimed
+/// after this age. Kept deliberately larger than the default lease TTL so a slow
+/// but still-lived transfer is never treated as garbage.
+pub const REMOTE_SCRATCH_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+/// Local `ssh-wrapper-bundle-*` temp dirs left by crashed runs.
+pub const LOCAL_TEMP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn system_time_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique scratch suffix: pid + millis + monotonic serial. The serial keeps
+/// names distinct even when two calls land in the same millisecond.
+pub fn unique_tmp_tag() -> String {
+    let serial = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{}.{}", std::process::id(), now_ms(), serial)
+}
 
 pub fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
@@ -176,23 +207,95 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
 pub fn hash_file(path: &Path) -> AppResult<String> {
     let bytes = std::fs::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hash_bytes(&bytes))
+}
+
+/// Deterministic per-process/per-tick scratch name used for atomic local writes.
+pub fn local_scratch_path(path: &Path, tag: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|item| item.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    path.with_file_name(format!("{}.{}.{}.tmp", name, tag, unique_tmp_tag()))
 }
 
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = local_scratch_path(path, "write");
     std::fs::write(&tmp, bytes)?;
     #[cfg(unix)]
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(tmp, path)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Sanitizes a user supplied component (profile name, socket name) into a
+/// filesystem-safe lock filename fragment.
+pub fn sanitize_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("default");
+    }
+    out.truncate(96);
+    out
+}
+
+/// True when `name` belongs to this tool's scratch namespace. Business files
+/// are deliberately never matched.
+pub fn is_scratch_name(name: &str) -> bool {
+    name.starts_with("ssh-wrapper-bundle-")
+}
+
+/// Pure staleness predicate used by the local temp sweeper and tests.
+pub fn is_stale_scratch(name: &str, mtime_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
+    is_scratch_name(name) && now_ms.saturating_sub(mtime_ms) > ttl_ms
+}
+
+/// Best-effort removal of `ssh-wrapper-bundle-*` temp dirs older than `ttl_ms`.
+/// Returns the number of directories removed.
+pub fn sweep_stale_local_temp_dirs(now: u64, ttl_ms: u64) -> usize {
+    let root = env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_scratch_name(&name) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let mtime_ms = metadata.modified().map(system_time_ms).unwrap_or(now);
+        if is_stale_scratch(&name, mtime_ms, now, ttl_ms) {
+            if entry.path().is_dir() {
+                if std::fs::remove_dir_all(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            } else if std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 pub fn run_with_timeout<T, F>(timeout_ms: u64, future: F) -> AppResult<T>
@@ -227,8 +330,45 @@ pub fn normalize_positive_u64(value: &str, message: &str) -> AppResult<u64> {
     Ok(parsed)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockOutcome {
+    Acquired,
+    WouldBlock,
+}
+
+pub fn open_lock_file(path: &Path) -> AppResult<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
 #[cfg(unix)]
-pub fn lock_file_exclusive(file: &std::fs::File) -> AppResult<()> {
+pub fn try_lock_file_exclusive(file: &File) -> AppResult<LockOutcome> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(LockOutcome::Acquired);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+            Ok(LockOutcome::WouldBlock)
+        }
+        _ => Err(AppError::new(format!(
+            "Failed to acquire exclusive file lock: {}",
+            error
+        ))),
+    }
+}
+
+#[cfg(unix)]
+pub fn lock_file_exclusive(file: &File) -> AppResult<()> {
     let fd = std::os::fd::AsRawFd::as_raw_fd(file);
     let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
     if rc == 0 {
@@ -242,7 +382,7 @@ pub fn lock_file_exclusive(file: &std::fs::File) -> AppResult<()> {
 }
 
 #[cfg(unix)]
-pub fn unlock_file(file: &std::fs::File) -> AppResult<()> {
+pub fn unlock_file(file: &File) -> AppResult<()> {
     let fd = std::os::fd::AsRawFd::as_raw_fd(file);
     let rc = unsafe { libc::flock(fd, libc::LOCK_UN) };
     if rc == 0 {
@@ -255,14 +395,162 @@ pub fn unlock_file(file: &std::fs::File) -> AppResult<()> {
     }
 }
 
-#[cfg(not(unix))]
-pub fn lock_file_exclusive(_file: &std::fs::File) -> AppResult<()> {
+#[cfg(windows)]
+mod win_lock {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    const MAX_LOW: u32 = u32::MAX;
+    const MAX_HIGH: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            file: Handle,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            file: Handle,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    fn overlapped() -> Overlapped {
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        }
+    }
+
+    pub fn lock(file: &std::fs::File, nonblocking: bool) -> bool {
+        let mut ov = overlapped();
+        let mut flags = LOCKFILE_EXCLUSIVE_LOCK;
+        if nonblocking {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        let handle = file.as_raw_handle() as Handle;
+        unsafe { LockFileEx(handle, flags, 0, MAX_LOW, MAX_HIGH, &mut ov) != 0 }
+    }
+
+    pub fn unlock(file: &std::fs::File) -> bool {
+        let mut ov = overlapped();
+        let handle = file.as_raw_handle() as Handle;
+        unsafe { UnlockFileEx(handle, 0, MAX_LOW, MAX_HIGH, &mut ov) != 0 }
+    }
+}
+
+#[cfg(windows)]
+pub fn try_lock_file_exclusive(file: &File) -> AppResult<LockOutcome> {
+    if win_lock::lock(file, true) {
+        return Ok(LockOutcome::Acquired);
+    }
+    let error = std::io::Error::last_os_error();
+    // ERROR_LOCK_VIOLATION == 33 when the lock is held elsewhere.
+    match error.raw_os_error() {
+        Some(33) => Ok(LockOutcome::WouldBlock),
+        _ => Err(AppError::new(format!(
+            "Failed to acquire exclusive file lock: {}",
+            error
+        ))),
+    }
+}
+
+#[cfg(windows)]
+pub fn lock_file_exclusive(file: &File) -> AppResult<()> {
+    if win_lock::lock(file, false) {
+        Ok(())
+    } else {
+        Err(AppError::new(format!(
+            "Failed to acquire exclusive file lock: {}",
+            std::io::Error::last_os_error()
+        )))
+    }
+}
+
+#[cfg(windows)]
+pub fn unlock_file(file: &File) -> AppResult<()> {
+    if win_lock::unlock(file) {
+        Ok(())
+    } else {
+        Err(AppError::new(format!(
+            "Failed to release file lock: {}",
+            std::io::Error::last_os_error()
+        )))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn try_lock_file_exclusive(_file: &File) -> AppResult<LockOutcome> {
+    Ok(LockOutcome::Acquired)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn lock_file_exclusive(_file: &File) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-pub fn unlock_file(_file: &std::fs::File) -> AppResult<()> {
+#[cfg(not(any(unix, windows)))]
+pub fn unlock_file(_file: &File) -> AppResult<()> {
     Ok(())
+}
+
+/// RAII exclusive file lock. The OS releases the lock when the handle is closed
+/// (process exit included), which is exactly the crash-safety property we want.
+pub struct FileLockGuard {
+    file: File,
+}
+
+impl FileLockGuard {
+    pub fn acquire_blocking(path: &Path) -> AppResult<Self> {
+        let file = open_lock_file(path)?;
+        lock_file_exclusive(&file)?;
+        Ok(Self { file })
+    }
+
+    /// Returns `None` when another process currently holds the lock.
+    pub fn try_acquire(path: &Path) -> AppResult<Option<Self>> {
+        let file = open_lock_file(path)?;
+        match try_lock_file_exclusive(&file)? {
+            LockOutcome::Acquired => Ok(Some(Self { file })),
+            LockOutcome::WouldBlock => Ok(None),
+        }
+    }
+
+    pub fn is_locked_by_other(path: &Path) -> AppResult<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        Ok(Self::try_acquire(path)?.is_none())
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = unlock_file(&self.file);
+    }
 }
 
 pub fn resolve_pty(connection: &crate::config::Connection, override_pty: Option<bool>) -> bool {
@@ -365,5 +653,52 @@ mod tests {
     fn empty_allow_list_permits_all_paths() {
         let conn = connection(Vec::new());
         assert!(ensure_local_path_allowed(&conn, Path::new("/etc/hostname")).is_ok());
+    }
+
+    #[test]
+    fn sanitize_component_keeps_only_safe_characters() {
+        assert_eq!(sanitize_component("mtl-dev_1"), "mtl-dev_1");
+        assert_eq!(sanitize_component("a/b\\c:d"), "a-b-c-d");
+        assert_eq!(sanitize_component("../etc/passwd"), "---etc-passwd");
+        assert_eq!(sanitize_component(""), "default");
+        assert_eq!(sanitize_component("名字").len(), 2);
+    }
+
+    #[test]
+    fn scratch_predicate_only_matches_our_namespace() {
+        assert!(is_scratch_name("ssh-wrapper-bundle-123-456"));
+        assert!(!is_scratch_name("bundle-123"));
+        assert!(is_stale_scratch("ssh-wrapper-bundle-1", 1_000, 2_000, 500));
+        assert!(!is_stale_scratch("ssh-wrapper-bundle-1", 1_000, 1_400, 500));
+        assert!(!is_stale_scratch("important.txt", 0, 10_000_000, 1));
+    }
+
+    #[test]
+    fn local_scratch_paths_are_unique_and_atomic_target_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.json");
+        let first = local_scratch_path(&target, "write");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = local_scratch_path(&target, "write");
+        assert_ne!(first, second);
+        assert!(first
+            .to_string_lossy()
+            .contains(&std::process::id().to_string()));
+        write_private_file(&target, b"payload").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_lock_guard_reports_contention_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locks").join("sync-demo.lock");
+        let first = FileLockGuard::try_acquire(&path).unwrap().unwrap();
+        assert!(FileLockGuard::try_acquire(&path).unwrap().is_none());
+        assert!(FileLockGuard::is_locked_by_other(&path).unwrap());
+        drop(first);
+        assert!(!FileLockGuard::is_locked_by_other(&path).unwrap());
+        let second = FileLockGuard::try_acquire(&path).unwrap().unwrap();
+        drop(second);
     }
 }

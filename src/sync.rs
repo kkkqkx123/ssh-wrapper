@@ -9,8 +9,10 @@ use crate::manifest::{self, Manifest, ManifestDiff, PathFilter, MANIFEST_FILE};
 use crate::ssh::{connect_russh, execute_remote_command_with_session_async, open_sftp_session};
 use crate::transfer::upload_file_with_sftp_async;
 use crate::utils::{
-    ensure_local_path_allowed, ensure_remote_relative, format_bytes, path_absolute, sftp_path,
+    ensure_local_path_allowed, ensure_remote_relative, format_bytes, now_ms, path_absolute,
+    sftp_path, FileLockGuard, LOCAL_TEMP_TTL_MS, REMOTE_SCRATCH_TTL_MS,
 };
+use rand_core::{OsRng, RngCore};
 use russh::client;
 use russh::Disconnect;
 use russh_sftp::client::SftpSession;
@@ -23,6 +25,8 @@ use tokio::io::AsyncWriteExt;
 
 const SYNC_CONFIG_VERSION: u8 = 1;
 const MODES: [&str; 4] = ["bundle", "incremental", "artifact", "status"];
+const DEFAULT_LOCK_TTL_SECS: u64 = 30 * 60;
+pub const REMOTE_LEASE_FILE: &str = ".ssh-wrapper-sync.lock";
 
 pub const HELP_SYNC: &str = "\
 ssh-wrapper sync - Project-level code / artifact synchronization over SSH.
@@ -51,6 +55,7 @@ Options:
   --allow-delete         Required for delete=mirror
   --yes                  Do not prompt before deleting remote files
   --keep-prev            bundle swap: keep the previous tree for rollback
+  --break-lock           Break an existing/stale remote lease before syncing
   --insecure-skip-host-key  Skip host key verification (INSECURE, debugging only)
   --json                 Print a machine-readable summary
   -h, --help             Show this help
@@ -58,6 +63,15 @@ Options:
 
 Profiles live in sync.json and reference a connection by name; credentials are
 never stored in sync.json. See docs/plan/project-sync-plan.md for the schema.
+
+Concurrency:
+  Mutating modes take a per-profile local lock and a remote lease at remoteRoot.
+  status and --dry-run are read-only and take neither. A conflict exits 4; use
+  'sync status <profile>' to inspect localLockHeld / remoteLease / staleScratch.
+  lockTtlSecs (profile option, default 1800) controls remote lease expiry.
+
+Exit codes:
+  0 success   1 generic error   4 concurrency conflict (lock/lease/baseline)
 ";
 
 #[derive(Debug)]
@@ -75,6 +89,7 @@ pub struct SyncCli {
     pub json: bool,
     pub yes: bool,
     pub keep_prev: bool,
+    pub break_lock: bool,
 }
 
 fn empty_global_args() -> GlobalArgs {
@@ -104,6 +119,7 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
         json: false,
         yes: false,
         keep_prev: false,
+        break_lock: false,
     };
     let argv: Vec<String> = argv
         .into_iter()
@@ -129,6 +145,7 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
             "--allow-delete" => cli.allow_delete = true,
             "--yes" => cli.yes = true,
             "--keep-prev" => cli.keep_prev = true,
+            "--break-lock" => cli.break_lock = true,
             "--config" => {
                 cli.global.config_path = PathBuf::from(take_value(&mut iter, "--config")?);
             }
@@ -235,6 +252,8 @@ pub struct SyncProfile {
     #[serde(default)]
     pub verify: VerifyConfig,
     #[serde(default)]
+    pub lock_ttl_secs: Option<u64>,
+    #[serde(default)]
     pub bundle: BundleConfig,
     #[serde(default)]
     pub pre_commands: Vec<String>,
@@ -303,6 +322,10 @@ impl SyncProfile {
         }
     }
 
+    pub fn effective_lock_ttl_secs(&self) -> u64 {
+        self.lock_ttl_secs.unwrap_or(DEFAULT_LOCK_TTL_SECS)
+    }
+
     pub fn validate(&self, mode: &str) -> AppResult<()> {
         if self.connection.trim().is_empty() {
             return Err(AppError::new("sync profile is missing connection"));
@@ -362,6 +385,9 @@ impl SyncProfile {
         if self.effective_kind() == "code" && mode != "status" && self.local_root.is_none() {
             return Err(AppError::new("sync profile is missing localRoot"));
         }
+        if self.lock_ttl_secs == Some(0) {
+            return Err(AppError::new("lockTtlSecs must be a positive integer"));
+        }
         Ok(())
     }
 }
@@ -408,6 +434,30 @@ pub struct SyncSummary {
     pub package: Option<BundleReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<ManifestDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<ConcurrencyStatus>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConcurrencyStatus {
+    pub local_lock_held: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_lock_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_lease: Option<LeaseStatus>,
+    pub stale_scratch: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseStatus {
+    pub holder: String,
+    pub host: String,
+    pub pid: u32,
+    pub acquired_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub expired: bool,
 }
 
 pub fn run(cli: SyncCli) -> AppResult<()> {
@@ -419,6 +469,21 @@ pub fn run(cli: SyncCli) -> AppResult<()> {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let json = cli.json;
+    match run_inner(cli) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if json {
+                eprintln!("{}", error.to_json());
+                Err(error.suppressed())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn run_inner(cli: SyncCli) -> AppResult<()> {
     let config_path = cli.global.config_path.clone();
     let sync_path = match &cli.sync_config {
         Some(path) => path.clone(),
@@ -437,6 +502,15 @@ pub fn run(cli: SyncCli) -> AppResult<()> {
         })?
         .clone();
     profile.validate(&cli.mode)?;
+    let _local_lock = if should_take_local_lock(&cli.mode, cli.dry_run) {
+        Some(acquire_profile_lock(&config_path, &cli.profile)?)
+    } else {
+        None
+    };
+    let swept = crate::utils::sweep_stale_local_temp_dirs(now_ms(), LOCAL_TEMP_TTL_MS);
+    if swept > 0 && !cli.json {
+        eprintln!("[sync] removed {} stale local bundle temp dir(s)", swept);
+    }
     prepare_connection_config(&config_path, &profile.connection)?;
     let configs = load_config_for_connection(&config_path, &profile.connection)?;
     let connection = find_connection(&configs, &profile.connection)?.clone();
@@ -462,6 +536,45 @@ pub fn run(cli: SyncCli) -> AppResult<()> {
     Ok(())
 }
 
+fn should_take_local_lock(mode: &str, dry_run: bool) -> bool {
+    mode != "status" && !dry_run
+}
+
+fn should_take_remote_lease(mode: &str, dry_run: bool) -> bool {
+    mode != "status" && !dry_run
+}
+
+fn profile_lock_path(config_path: &Path, profile: &str) -> AppResult<PathBuf> {
+    let absolute = path_absolute(config_path)?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| AppError::new("Failed to determine config directory"))?;
+    Ok(parent.join("locks").join(format!(
+        "sync-{}.lock",
+        crate::utils::sanitize_component(profile)
+    )))
+}
+
+fn acquire_profile_lock(config_path: &Path, profile: &str) -> AppResult<FileLockGuard> {
+    let path = profile_lock_path(config_path, profile)?;
+    match FileLockGuard::try_acquire(&path)? {
+        Some(guard) => Ok(guard),
+        None => Err(AppError::conflict(
+            crate::error::CODE_SYNC_LOCK_HELD,
+            format!(
+                "another sync is already running for profile '{}' (or a stale process holds the lock)",
+                profile
+            ),
+        )
+        .with_detail("profile", profile)
+        .with_detail("lockPath", path.display().to_string())
+        .with_detail(
+            "hint",
+            "wait for it to finish, or run 'ssh-wrapper sync status <profile>' to inspect",
+        )),
+    }
+}
+
 async fn execute_async(
     cli: &SyncCli,
     profile: &SyncProfile,
@@ -470,24 +583,65 @@ async fn execute_async(
     host_key: &HostKeyContext,
 ) -> AppResult<SyncSummary> {
     let session = connect_russh(configs, connection, host_key).await?;
+    let lease = if should_take_remote_lease(&cli.mode, cli.dry_run) {
+        acquire_remote_lease(
+            &session,
+            connection,
+            &profile.remote_root,
+            &cli.profile,
+            profile.effective_lock_ttl_secs(),
+            cli.break_lock,
+        )
+        .await?
+    } else {
+        None
+    };
+    let result = run_sync_body(&session, connection, cli, profile, lease.as_ref()).await;
+    if let Some(active) = lease.as_ref() {
+        if let Err(error) = release_remote_lease(&session, connection, active).await {
+            eprintln!("[sync] failed to release remote lease: {}", error);
+        }
+    }
+    let _ = session
+        .disconnect(Disconnect::ByApplication, "", "English")
+        .await;
+    result
+}
+
+async fn run_sync_body(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    cli: &SyncCli,
+    profile: &SyncProfile,
+    lease: Option<&RemoteLease>,
+) -> AppResult<SyncSummary> {
+    if let Some(active) = lease {
+        refresh_remote_lease(session, connection, active).await?;
+        match cleanup_remote_scratch(session, connection, &profile.remote_root).await {
+            Ok(0) => {}
+            Ok(removed) => {
+                if !cli.json {
+                    eprintln!("[sync] reclaimed {} stale remote scratch file(s)", removed);
+                }
+            }
+            Err(error) => eprintln!("[sync] remote scratch cleanup skipped: {}", error),
+        }
+    }
     if should_run_hooks(&cli.mode, cli.dry_run) {
-        run_commands(&session, connection, &profile.pre_commands).await?;
+        run_commands(session, connection, &profile.pre_commands).await?;
     }
     let summary = match cli.mode.as_str() {
-        "bundle" => bundle_mode(&session, connection, cli, profile).await?,
-        "incremental" => incremental_mode(&session, connection, cli, profile).await?,
-        "artifact" => artifact_mode(&session, connection, cli, profile).await?,
-        "status" => status_mode(&session, connection, cli, profile).await?,
+        "bundle" => bundle_mode(session, connection, cli, profile, lease).await?,
+        "incremental" => incremental_mode(session, connection, cli, profile, lease).await?,
+        "artifact" => artifact_mode(session, connection, cli, profile, lease).await?,
+        "status" => status_mode(session, connection, cli, profile).await?,
         other => {
             return Err(AppError::new(format!("Unsupported sync mode: {}", other)));
         }
     };
     if should_run_hooks(&cli.mode, cli.dry_run) {
-        run_commands(&session, connection, &profile.post_commands).await?;
+        run_commands(session, connection, &profile.post_commands).await?;
     }
-    let _ = session
-        .disconnect(Disconnect::ByApplication, "", "English")
-        .await;
     Ok(summary)
 }
 
@@ -531,6 +685,7 @@ async fn bundle_mode(
     connection: &Connection,
     cli: &SyncCli,
     profile: &SyncProfile,
+    lease: Option<&RemoteLease>,
 ) -> AppResult<SyncSummary> {
     let root = local_root(profile)?;
     ensure_local_path_allowed(connection, &root)?;
@@ -574,6 +729,9 @@ async fn bundle_mode(
     );
     let mut built = bundle::build_package(&root, &opts, cli.git_ref.as_deref())?;
     built.manifest.profile = Some(cli.profile.clone());
+    if let Some(active) = lease {
+        refresh_remote_lease(session, connection, active).await?;
+    }
     let deploy_result = bundle::deploy(
         session,
         connection,
@@ -608,6 +766,7 @@ async fn bundle_mode(
         verification: Some(profile.verify.mode.clone()),
         package: Some(report),
         diff: None,
+        concurrency: None,
     })
 }
 
@@ -616,15 +775,16 @@ async fn incremental_mode(
     connection: &Connection,
     cli: &SyncCli,
     profile: &SyncProfile,
+    lease: Option<&RemoteLease>,
 ) -> AppResult<SyncSummary> {
     let root = local_root(profile)?;
     ensure_local_path_allowed(connection, &root)?;
     let remote_root = profile.remote_root.trim().to_string();
     let filter = PathFilter::new(profile.include.clone(), profile.exclude.clone(), false)?;
     let sftp = open_sftp_session(session, connection).await?;
-    let previous = read_remote_manifest(&sftp, &remote_root)
-        .await?
-        .unwrap_or_default();
+    let (previous_manifest, previous_fingerprint) =
+        read_remote_manifest(&sftp, &remote_root).await?;
+    let previous = previous_manifest.unwrap_or_default();
 
     let source = profile.source.as_deref().unwrap_or("git").to_string();
     let source = if source == "git" && !root.join(".git").exists() {
@@ -715,11 +875,15 @@ async fn incremental_mode(
             verification: Some(profile.verify.mode.clone()),
             package: None,
             diff: None,
+            concurrency: None,
         });
     }
 
     let mut verified = true;
     if !cli.dry_run {
+        if let Some(active) = lease {
+            refresh_remote_lease(session, connection, active).await?;
+        }
         for relative in &puts {
             let absolute = manifest::local_path(&root, relative)?;
             let target = ensure_remote_relative(&remote_root, relative)
@@ -757,6 +921,23 @@ async fn incremental_mode(
             files,
             ..Manifest::default()
         };
+        let (_, current_fingerprint) = read_remote_manifest(&sftp, &remote_root).await?;
+        if baseline_changed(&previous_fingerprint, &current_fingerprint) {
+            let _ = sftp.close().await;
+            return Err(AppError::conflict(
+                crate::error::CODE_SYNC_BASELINE_CHANGED,
+                "the remote manifest changed while this sync was running; aborting instead of overwriting the newer baseline",
+            )
+            .with_detail("profile", cli.profile.clone())
+            .with_detail("remoteRoot", remote_root.clone())
+            .with_detail(
+                "hint",
+                "re-run once the other writer finishes; this run's uploads are already present remotely",
+            ));
+        }
+        if let Some(active) = lease {
+            refresh_remote_lease(session, connection, active).await?;
+        }
         write_remote_manifest(&sftp, &remote_root, &manifest).await?;
         verified = profile.verify.mode == "none";
     }
@@ -775,6 +956,7 @@ async fn incremental_mode(
         verification: Some(profile.verify.mode.clone()),
         package: None,
         diff: None,
+        concurrency: None,
     })
 }
 
@@ -783,6 +965,7 @@ async fn artifact_mode(
     connection: &Connection,
     cli: &SyncCli,
     profile: &SyncProfile,
+    lease: Option<&RemoteLease>,
 ) -> AppResult<SyncSummary> {
     let root = local_root(profile)?;
     ensure_local_path_allowed(connection, &root)?;
@@ -811,6 +994,9 @@ async fn artifact_mode(
     }
     let mut verified = !cli.dry_run;
     if !cli.dry_run {
+        if let Some(active) = lease {
+            refresh_remote_lease(session, connection, active).await?;
+        }
         let sftp = open_sftp_session(session, connection).await?;
         let relatives: Vec<String> = files.keys().cloned().collect();
         for relative in &relatives {
@@ -845,6 +1031,7 @@ async fn artifact_mode(
         verification: Some(profile.verify.mode.clone()),
         package: None,
         diff: None,
+        concurrency: None,
     })
 }
 
@@ -862,10 +1049,16 @@ async fn status_mode(
     )?;
     let current = manifest::scan_local(&root, &filter, false)?;
     let sftp = open_sftp_session(session, connection).await?;
-    let previous = read_remote_manifest(&sftp, &profile.remote_root)
-        .await?
-        .unwrap_or_default();
+    let (previous, _) = read_remote_manifest(&sftp, &profile.remote_root).await?;
+    let previous = previous.unwrap_or_default();
+    let remote_lease = read_lease_status(&sftp, &profile.remote_root).await;
     let _ = sftp.close().await;
+    let stale_scratch = list_stale_remote_scratch(session, connection, &profile.remote_root)
+        .await
+        .map(|items| items.len())
+        .unwrap_or(0);
+    let lock_path = profile_lock_path(&cli.global.config_path, &cli.profile)?;
+    let local_lock_held = FileLockGuard::is_locked_by_other(&lock_path).unwrap_or(false);
     let diff = manifest::diff_manifest(&previous, &current);
     if diff.is_empty() {
         eprintln!("[sync] local tree matches the remote manifest");
@@ -890,6 +1083,28 @@ async fn status_mode(
         verification: None,
         package: None,
         diff: Some(diff),
+        concurrency: Some(ConcurrencyStatus {
+            local_lock_held,
+            local_lock_path: Some(lock_path.display().to_string()),
+            remote_lease,
+            stale_scratch,
+        }),
+    })
+}
+
+async fn read_lease_status(sftp: &SftpSession, remote_root: &str) -> Option<LeaseStatus> {
+    let path = sftp_path(&lease_path(remote_root));
+    let record = read_lease_record(sftp, &path).await.ok()?;
+    let expired = lease_expired(record.ts_ms, now_ms(), record.ttl_secs);
+    Some(LeaseStatus {
+        holder: record.holder,
+        host: record.host,
+        pid: record.pid,
+        acquired_at_ms: record.ts_ms,
+        expires_at_ms: record
+            .ts_ms
+            .saturating_add(record.ttl_secs.saturating_mul(1000)),
+        expired,
     })
 }
 
@@ -921,16 +1136,33 @@ async fn read_remote_file_set(
     Ok(listing
         .lines()
         .filter_map(|line| line.trim_end().strip_prefix("./"))
-        .filter(|line| {
-            let line = *line;
-            !line.is_empty()
-                && line != MANIFEST_FILE
-                && line != crate::bundle::BUILD_INFO_FILE
-                && !line.ends_with(".tmp")
-                && !line.split('/').any(|segment| segment == ".git")
-        })
+        .filter(|line| !line.is_empty() && !is_remote_scratch(line))
         .map(|line| line.to_string())
         .collect())
+}
+
+/// Paths owned by this tool's scratch namespace. These must never be treated
+/// as business files by mirror/delete logic, otherwise a concurrent in-flight
+/// upload (`.part`) or the remote lease itself would be deleted.
+pub fn is_remote_scratch(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    if name.is_empty() {
+        return true;
+    }
+    if name == MANIFEST_FILE
+        || name == crate::bundle::BUILD_INFO_FILE
+        || name == REMOTE_LEASE_FILE
+        || name.ends_with(".tmp")
+        || name.ends_with(".part")
+        || name.ends_with(".part.meta")
+    {
+        return true;
+    }
+    relative.split('/').any(|segment| {
+        segment == ".git"
+            || segment.starts_with(".ssh-wrapper-new.")
+            || segment.starts_with(".ssh-wrapper-prev.")
+    })
 }
 
 fn mirror_deletes(
@@ -949,20 +1181,25 @@ fn mirror_deletes(
 async fn read_remote_manifest(
     sftp: &SftpSession,
     remote_root: &str,
-) -> AppResult<Option<Manifest>> {
+) -> AppResult<(Option<Manifest>, Option<String>)> {
     let path = format!("{}/{}", remote_root.trim_end_matches('/'), MANIFEST_FILE);
     if sftp.metadata(sftp_path(&path)).await.is_err() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let bytes = sftp.read(sftp_path(&path)).await.map_err(|error| {
-        AppError::new(format!("Failed to read remote manifest {}: {}", path, error))
+        AppError::new(format!(
+            "Failed to read remote manifest {}: {}",
+            path, error
+        ))
     })?;
-    Manifest::load(&bytes).map(Some).map_err(|error| {
+    let fingerprint = Some(crate::utils::hash_bytes(&bytes));
+    let manifest = Manifest::load(&bytes).map_err(|error| {
         AppError::new(format!(
             "Remote manifest {} is corrupted: {}. Remove the file and re-run 'sync incremental --all' to rebuild the baseline.",
             path, error
         ))
-    })
+    })?;
+    Ok((Some(manifest), fingerprint))
 }
 
 async fn write_remote_manifest(
@@ -971,37 +1208,314 @@ async fn write_remote_manifest(
     manifest: &Manifest,
 ) -> AppResult<()> {
     let path = format!("{}/{}", remote_root.trim_end_matches('/'), MANIFEST_FILE);
-    let temp_path = format!("{}.tmp", path);
     let bytes = manifest.to_bytes()?;
-    {
-        let mut file = sftp
-            .open_with_flags(
-                sftp_path(&temp_path),
-                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-            )
-            .await
-            .map_err(|error| {
-                AppError::new(format!(
-                    "Failed to write remote manifest {}: {}",
-                    temp_path, error
-                ))
-            })?;
-        file.write_all(&bytes).await?;
-        file.shutdown().await?;
-    }
-    let temp = sftp_path(&temp_path);
-    let target = sftp_path(&path);
-    if let Err(error) = sftp.rename(temp.clone(), target.clone()).await {
-        // Servers without POSIX overwrite-rename: drop the old manifest and retry.
-        let _ = sftp.remove_file(target.clone()).await;
-        sftp.rename(temp, target).await.map_err(|retry_error| {
+    crate::transfer::upload_bytes_atomic(sftp, &bytes, &sftp_path(&path))
+        .await
+        .map_err(|error| {
             AppError::new(format!(
-                "Failed to finalize remote manifest {} -> {}: {} (rename: {})",
-                temp_path, path, retry_error, error
+                "Failed to write remote manifest {}: {}",
+                path, error
             ))
-        })?;
+        })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaseRecord {
+    holder: String,
+    host: String,
+    pid: u32,
+    ts_ms: u64,
+    ttl_secs: u64,
+    nonce: String,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteLease {
+    path: String,
+    nonce: String,
+}
+
+fn new_nonce() -> String {
+    let mut bytes = [0_u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
+}
+
+fn lease_expired(ts_ms: u64, now_ms: u64, ttl_secs: u64) -> bool {
+    now_ms.saturating_sub(ts_ms) > ttl_secs.saturating_mul(1000)
+}
+
+fn baseline_changed(previous: &Option<String>, current: &Option<String>) -> bool {
+    previous != current
+}
+
+fn lease_path(remote_root: &str) -> String {
+    format!(
+        "{}/{}",
+        remote_root.trim_end_matches('/'),
+        REMOTE_LEASE_FILE
+    )
+}
+
+async fn read_lease_record(sftp: &SftpSession, path: &str) -> AppResult<LeaseRecord> {
+    let bytes = sftp.read(path.to_string()).await.map_err(|error| {
+        AppError::new(format!("Failed to read remote lease {}: {}", path, error))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        AppError::new(format!(
+            "Remote lease {} is corrupted: {}. Remove it with --break-lock.",
+            path, error
+        ))
+    })
+}
+
+fn lease_conflict(record: &LeaseRecord, path: &str) -> AppError {
+    AppError::conflict(
+        crate::error::CODE_SYNC_LEASE_HELD,
+        format!(
+            "remote lease is held by {}@{} (pid {})",
+            record.holder, record.host, record.pid
+        ),
+    )
+    .with_detail("leasePath", path.to_string())
+    .with_detail("holder", record.holder.clone())
+    .with_detail("host", record.host.clone())
+    .with_detail("pid", record.pid)
+    .with_detail("acquiredAtMs", record.ts_ms)
+    .with_detail(
+        "expiresAtMs",
+        record
+            .ts_ms
+            .saturating_add(record.ttl_secs.saturating_mul(1000)),
+    )
+    .with_detail(
+        "hint",
+        "wait for the holder to finish; only use --break-lock if you are sure the process is dead",
+    )
+}
+
+async fn acquire_remote_lease(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    remote_root: &str,
+    profile: &str,
+    ttl_secs: u64,
+    break_lock: bool,
+) -> AppResult<Option<RemoteLease>> {
+    let root = remote_root.trim_end_matches('/');
+    let path = lease_path(root);
+    let sftp = open_sftp_session(session, connection).await?;
+    ensure_remote_dirs(&sftp, &format!("{}/.lease-probe", root)).await?;
+    let result =
+        acquire_lease_with_sftp(&sftp, connection, profile, &path, ttl_secs, break_lock).await;
+    let _ = sftp.close().await;
+    result.map(Some)
+}
+
+async fn acquire_lease_with_sftp(
+    sftp: &SftpSession,
+    connection: &Connection,
+    profile: &str,
+    path: &str,
+    ttl_secs: u64,
+    break_lock: bool,
+) -> AppResult<RemoteLease> {
+    let record = LeaseRecord {
+        holder: profile.to_string(),
+        host: connection.host.clone(),
+        pid: std::process::id(),
+        ts_ms: now_ms(),
+        ttl_secs,
+        nonce: new_nonce(),
+    };
+    let bytes = serde_json::to_vec(&record)?;
+    let target = sftp_path(path);
+    if break_lock {
+        match read_lease_record(sftp, &target).await {
+            Ok(existing) => eprintln!(
+                "[sync] --break-lock: dropping lease held by {}@{} (pid {})",
+                existing.holder, existing.host, existing.pid
+            ),
+            Err(_) => eprintln!(
+                "[sync] --break-lock: removing unreadable remote lease {}",
+                path
+            ),
+        }
+        let _ = sftp.remove_file(target.clone()).await;
     }
+    let mut created = match sftp
+        .open_with_flags(
+            target.clone(),
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
+        .await
+    {
+        Ok(mut file) => {
+            file.write_all(&bytes).await?;
+            file.shutdown().await?;
+            true
+        }
+        Err(_) => false,
+    };
+    if created {
+        // Servers with lax CREATE|EXCL may let two writers in; confirm we own it.
+        match read_lease_record(sftp, &target).await {
+            Ok(observed) if observed.nonce == record.nonce => {}
+            _ => created = false,
+        }
+    }
+    if created {
+        return Ok(RemoteLease {
+            path: target,
+            nonce: record.nonce,
+        });
+    }
+    if sftp.metadata(target.clone()).await.is_err() {
+        return Err(AppError::new(format!(
+            "Failed to create remote lease {}: unknown SFTP error",
+            path
+        )));
+    }
+    let existing = read_lease_record(sftp, &target).await?;
+    let expired = lease_expired(existing.ts_ms, now_ms(), existing.ttl_secs);
+    if !break_lock && !expired {
+        return Err(lease_conflict(&existing, path));
+    }
+    if !break_lock {
+        eprintln!(
+            "[sync] preempting expired remote lease held by {}@{} (pid {})",
+            existing.holder, existing.host, existing.pid
+        );
+    }
+    let mut claimed = record;
+    claimed.nonce = new_nonce();
+    crate::transfer::upload_bytes_with_sftp_async(sftp, &serde_json::to_vec(&claimed)?, &target)
+        .await?;
+    let observed = read_lease_record(sftp, &target).await?;
+    if observed.nonce != claimed.nonce {
+        return Err(AppError::conflict(
+            crate::error::CODE_SYNC_LEASE_HELD,
+            "lost the remote lease to another process while preempting it",
+        )
+        .with_detail("leasePath", path.to_string())
+        .with_detail("holder", observed.holder)
+        .with_detail(
+            "hint",
+            "re-run; if it keeps failing, inspect 'sync status' and consider --break-lock",
+        ));
+    }
+    Ok(RemoteLease {
+        path: target,
+        nonce: claimed.nonce,
+    })
+}
+
+async fn refresh_remote_lease(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    lease: &RemoteLease,
+) -> AppResult<()> {
+    let sftp = open_sftp_session(session, connection).await?;
+    let result = refresh_lease_with_sftp(&sftp, lease).await;
+    let _ = sftp.close().await;
+    result
+}
+
+async fn refresh_lease_with_sftp(sftp: &SftpSession, lease: &RemoteLease) -> AppResult<()> {
+    let mut record = read_lease_record(sftp, &lease.path).await?;
+    if record.nonce != lease.nonce {
+        return Err(AppError::conflict(
+            crate::error::CODE_SYNC_LEASE_HELD,
+            "the remote lease is no longer owned by this process",
+        )
+        .with_detail("leasePath", lease.path.clone())
+        .with_detail("holder", record.holder)
+        .with_detail(
+            "hint",
+            "another sync preempted this lease (likely an expired TTL); raise lockTtlSecs for long runs",
+        ));
+    }
+    record.ts_ms = now_ms();
+    crate::transfer::upload_bytes_with_sftp_async(sftp, &serde_json::to_vec(&record)?, &lease.path)
+        .await
+}
+
+async fn release_remote_lease(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    lease: &RemoteLease,
+) -> AppResult<()> {
+    let sftp = open_sftp_session(session, connection).await?;
+    if let Ok(bytes) = sftp.read(lease.path.clone()).await {
+        if let Ok(record) = serde_json::from_slice::<LeaseRecord>(&bytes) {
+            if record.nonce == lease.nonce {
+                let _ = sftp.remove_file(lease.path.clone()).await;
+            }
+        }
+    }
+    let _ = sftp.close().await;
     Ok(())
+}
+
+fn remote_scratch_patterns() -> &'static str {
+    "-name '*.part' -o -name '*.part.meta' -o -name '.ssh-wrapper-sync.json*.tmp'"
+}
+
+async fn list_stale_remote_scratch(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    remote_root: &str,
+) -> AppResult<Vec<String>> {
+    let root = remote_root.trim_end_matches('/');
+    let ttl_minutes = (REMOTE_SCRATCH_TTL_MS / 60_000).max(1);
+    let command = format!(
+        "cd {root} 2>/dev/null && find . -type f -mmin +{ttl} \\( {patterns} \\) -print 2>/dev/null || true",
+        root = crate::utils::shell_remote_path(root),
+        ttl = ttl_minutes,
+        patterns = remote_scratch_patterns()
+    );
+    let listing =
+        execute_remote_command_with_session_async(session, connection, &command, false).await?;
+    Ok(listing
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("./"))
+        .filter(|line| is_reclaimable_scratch(line))
+        .map(|line| line.to_string())
+        .collect())
+}
+
+fn is_reclaimable_scratch(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    if name == REMOTE_LEASE_FILE || name == MANIFEST_FILE || name == crate::bundle::BUILD_INFO_FILE
+    {
+        return false;
+    }
+    name.ends_with(".part")
+        || name.ends_with(".part.meta")
+        || (name.starts_with(MANIFEST_FILE) && name.ends_with(".tmp"))
+}
+
+async fn cleanup_remote_scratch(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    remote_root: &str,
+) -> AppResult<usize> {
+    let stale = list_stale_remote_scratch(session, connection, remote_root).await?;
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let sftp = open_sftp_session(session, connection).await?;
+    let root = remote_root.trim_end_matches('/');
+    let mut removed = 0;
+    for relative in stale {
+        let target = format!("{}/{}", root, relative);
+        if sftp.remove_file(sftp_path(&target)).await.is_ok() {
+            removed += 1;
+        }
+    }
+    let _ = sftp.close().await;
+    Ok(removed)
 }
 
 async fn ensure_remote_dirs(sftp: &SftpSession, target: &str) -> AppResult<()> {
@@ -1149,6 +1663,20 @@ fn print_summary(summary: &SyncSummary) {
             package.package, package.sha, package.strategy, package.remote_root
         );
     }
+    if let Some(concurrency) = &summary.concurrency {
+        println!(
+            "local_lock_held={} stale_scratch={}",
+            concurrency.local_lock_held, concurrency.stale_scratch
+        );
+        if let Some(lease) = &concurrency.remote_lease {
+            println!(
+                "remote_lease holder={}@{} pid={} expired={} expires_at_ms={}",
+                lease.holder, lease.host, lease.pid, lease.expired, lease.expires_at_ms
+            );
+        } else {
+            println!("remote_lease=none");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1178,6 +1706,7 @@ mod tests {
             delete: "none".to_string(),
             source: None,
             verify: VerifyConfig::default(),
+            lock_ttl_secs: None,
             bundle: BundleConfig::default(),
             pre_commands: Vec::new(),
             post_commands: Vec::new(),
@@ -1303,6 +1832,7 @@ mod tests {
             delete: "none".to_string(),
             source: None,
             verify: VerifyConfig::default(),
+            lock_ttl_secs: None,
             bundle: BundleConfig::default(),
             pre_commands: Vec::new(),
             post_commands: Vec::new(),
@@ -1327,6 +1857,7 @@ mod tests {
             delete: "none".to_string(),
             source: None,
             verify: VerifyConfig::default(),
+            lock_ttl_secs: None,
             bundle: BundleConfig::default(),
             pre_commands: Vec::new(),
             post_commands: Vec::new(),
@@ -1346,5 +1877,76 @@ mod tests {
         assert!(!is_within_root("code/dvw", "code/dvw/src"));
         assert!(!is_within_root("/", "/data/repo"));
         assert!(!is_within_root("/", "/"));
+    }
+
+    #[test]
+    fn remote_scratch_filter_covers_all_owned_paths() {
+        assert!(is_remote_scratch(".ssh-wrapper-sync.json"));
+        assert!(is_remote_scratch("BUILD_INFO.txt"));
+        assert!(is_remote_scratch(REMOTE_LEASE_FILE));
+        assert!(is_remote_scratch("src/lib.part"));
+        assert!(is_remote_scratch("src/lib.part.meta"));
+        assert!(is_remote_scratch(".ssh-wrapper-sync.json.42.123.tmp"));
+        assert!(is_remote_scratch(".ssh-wrapper-new.abc/src/lib.rs"));
+        assert!(is_remote_scratch(".ssh-wrapper-prev.abc/x"));
+        assert!(is_remote_scratch(".git/objects/x"));
+        assert!(!is_remote_scratch("src/main.rs"));
+        assert!(!is_remote_scratch("data/report.parts"));
+        assert!(!is_remote_scratch("a/.ssh-wrapper-newish/x"));
+    }
+
+    #[test]
+    fn reclaimable_scratch_never_includes_lease_or_manifest() {
+        assert!(is_reclaimable_scratch("src/lib.part"));
+        assert!(is_reclaimable_scratch("src/lib.part.meta"));
+        assert!(is_reclaimable_scratch(".ssh-wrapper-sync.json.42.1.tmp"));
+        assert!(!is_reclaimable_scratch(REMOTE_LEASE_FILE));
+        assert!(!is_reclaimable_scratch(MANIFEST_FILE));
+        assert!(!is_reclaimable_scratch(crate::bundle::BUILD_INFO_FILE));
+        assert!(!is_reclaimable_scratch("notes.tmp"));
+    }
+
+    #[test]
+    fn lease_ttl_boundaries() {
+        assert!(!lease_expired(1_000, 1_000, 60));
+        assert!(!lease_expired(1_000, 61_000, 60));
+        assert!(lease_expired(1_000, 61_001, 60));
+        assert!(!lease_expired(5_000, 1_000, 60));
+        assert!(lease_expired(0, u64::MAX, 1));
+    }
+
+    #[test]
+    fn baseline_fingerprint_detects_any_side_change() {
+        let a = Some("hash-a".to_string());
+        let b = Some("hash-b".to_string());
+        assert!(!baseline_changed(&a, &a));
+        assert!(baseline_changed(&a, &b));
+        assert!(baseline_changed(&a, &None));
+        assert!(baseline_changed(&None, &a));
+        assert!(!baseline_changed(&None, &None));
+    }
+
+    #[test]
+    fn profile_lock_path_is_sanitized_and_under_configured_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let path = profile_lock_path(&config, "team/a b").unwrap();
+        assert_eq!(path, dir.path().join("locks").join("sync-team-a-b.lock"));
+        assert_ne!(
+            profile_lock_path(&config, "a").unwrap(),
+            profile_lock_path(&config, "b").unwrap()
+        );
+    }
+
+    #[test]
+    fn lock_and_lease_modes_are_scoped_to_mutating_runs() {
+        assert!(should_take_local_lock("bundle", false));
+        assert!(should_take_local_lock("incremental", false));
+        assert!(should_take_local_lock("artifact", false));
+        assert!(!should_take_local_lock("status", false));
+        assert!(!should_take_local_lock("bundle", true));
+        assert!(should_take_remote_lease("bundle", false));
+        assert!(!should_take_remote_lease("bundle", true));
+        assert!(!should_take_remote_lease("status", false));
     }
 }
