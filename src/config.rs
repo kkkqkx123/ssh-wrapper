@@ -36,6 +36,9 @@ pub struct RawConnection {
     pub allowed_local_paths: Option<Vec<String>>,
     pub command_whitelist: Option<Vec<String>>,
     pub command_blacklist: Option<Vec<String>>,
+    pub tool_allowlist: Option<Vec<String>>,
+    pub tool_denylist: Option<Vec<String>>,
+    pub tool_remote_roots: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +63,9 @@ pub struct Connection {
     pub allowed_local_paths: Vec<String>,
     pub command_whitelist: Vec<PatternRule>,
     pub command_blacklist: Vec<PatternRule>,
+    pub tool_allowlist: Vec<String>,
+    pub tool_denylist: Vec<String>,
+    pub tool_remote_roots: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -335,6 +341,12 @@ pub fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connecti
     }
     let allowed_local_paths =
         ensure_string_array(entry.allowed_local_paths, "allowedLocalPaths", index)?;
+    let tool_allowlist =
+        ensure_string_array(entry.tool_allowlist, "toolAllowlist", index)?;
+    let tool_denylist =
+        ensure_string_array(entry.tool_denylist, "toolDenylist", index)?;
+    let tool_remote_roots =
+        ensure_string_array(entry.tool_remote_roots, "toolRemoteRoots", index)?;
     Ok(Connection {
         name,
         host,
@@ -351,6 +363,9 @@ pub fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connecti
         allowed_local_paths,
         command_whitelist: ensure_regex_array(entry.command_whitelist, "commandWhitelist", index)?,
         command_blacklist: ensure_regex_array(entry.command_blacklist, "commandBlacklist", index)?,
+        tool_allowlist,
+        tool_denylist,
+        tool_remote_roots,
     })
 }
 

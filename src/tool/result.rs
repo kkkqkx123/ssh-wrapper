@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tool::error::ToolError;
@@ -7,7 +7,7 @@ use crate::tool::error::ToolError;
 /// `--json` CLI contract consumed by agents / MCP clients. A non-zero remote
 /// exit is a *successful call* with `success=false` and `error` set, so the
 /// caller always receives the full stdout/stderr/exit_code.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub success: bool,
@@ -25,6 +25,8 @@ pub struct ToolResult {
     pub duration_ms: u64,
     pub truncated: bool,
     pub retry_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
 }
 
 impl ToolResult {
@@ -40,6 +42,7 @@ impl ToolResult {
             duration_ms: 0,
             truncated: false,
             retry_count: 0,
+            output_path: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl ToolResult {
             duration_ms: 0,
             truncated: false,
             retry_count: 0,
+            output_path: None,
         }
     }
 
@@ -86,5 +90,33 @@ impl ToolResult {
     pub fn with_truncated(mut self, truncated: bool) -> Self {
         self.truncated = truncated;
         self
+    }
+
+    pub fn with_output_path(mut self, path: impl Into<String>) -> Self {
+        self.output_path = Some(path.into());
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_result_contract_fields_stay_stable() {
+        let result = ToolResult::ok("exec")
+            .with_exit_code(0)
+            .with_stdout("hi")
+            .with_truncated(false);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["success"], true);
+        assert_eq!(value["tool"], "exec");
+        assert_eq!(value["exitCode"], 0);
+        assert_eq!(value["stdout"], "hi");
+        assert!(value.get("outputPath").is_none());
+        let spilled = ToolResult::ok("exec").with_output_path("/tmp/full.log").with_truncated(true);
+        let spilled_value = serde_json::to_value(&spilled).unwrap();
+        assert_eq!(spilled_value["truncated"], true);
+        assert_eq!(spilled_value["outputPath"], "/tmp/full.log");
     }
 }

@@ -40,6 +40,8 @@ pub struct DaemonRequest {
     pub remote_path: Option<String>,
     pub cache_ttl_ms: Option<u64>,
     pub pty: Option<bool>,
+    pub tool: Option<String>,
+    pub args: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +51,8 @@ pub struct DaemonResponse {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<serde_json::Value>,
 }
 
 pub(crate) struct PoolEntry {
@@ -135,6 +139,29 @@ pub fn request_daemon_transfer(parsed: &TransferArgs, operation: &str) -> AppRes
     });
     request_daemon(&config_path, &request)?;
     Ok(())
+}
+
+pub fn request_daemon_tool(
+    config_path: &Path,
+    connection_name: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    timeout_ms: u64,
+    cache_ttl_ms: Option<u64>,
+) -> AppResult<serde_json::Value> {
+    let resolved = path_absolute(config_path)?;
+    let request = serde_json::json!({
+        "operation": "tool",
+        "configPath": resolved,
+        "cwd": env::current_dir()?,
+        "connectionName": connection_name,
+        "tool": tool,
+        "args": args,
+        "timeout": timeout_ms,
+        "cacheTtlMs": cache_ttl_ms,
+    });
+    let response = request_daemon(&resolved, &request)?;
+    response.tool_result.ok_or_else(|| AppError::new("Daemon tool response is missing tool_result"))
 }
 
 fn request_daemon(config_path: &Path, request: &serde_json::Value) -> AppResult<DaemonResponse> {
@@ -474,6 +501,7 @@ pub fn run_daemon(argv: Vec<String>) -> AppResult<()> {
                             ok: false,
                             message: Some(error.to_string()),
                             stdout: None,
+                            tool_result: None,
                         },
                     };
                 let should_stop = response.stdout.as_deref() == Some("stop");
@@ -526,6 +554,7 @@ pub fn run_daemon(argv: Vec<String>) -> AppResult<()> {
                             ok: false,
                             message: Some(error.to_string()),
                             stdout: None,
+                            tool_result: None,
                         },
                     };
                 let should_stop = response.stdout.as_deref() == Some("stop");
@@ -610,6 +639,7 @@ fn handle_daemon_stream<S: Read + Write>(
             ok: true,
             message: None,
             stdout: None,
+            tool_result: None,
         });
     }
     if raw_value.get("operation").and_then(|item| item.as_str()) == Some("stop") {
@@ -617,6 +647,7 @@ fn handle_daemon_stream<S: Read + Write>(
             ok: true,
             message: None,
             stdout: Some("stop".to_string()),
+            tool_result: None,
         });
     }
     let request: DaemonRequest = serde_json::from_value(raw_value)?;
@@ -673,6 +704,20 @@ fn handle_daemon_stream<S: Read + Write>(
         .ok_or_else(|| AppError::new("Connection pool entry disappeared"))?;
     entry.ttl_ms = ttl_ms;
     entry.last_used_at = Instant::now();
+    if request.operation == "tool" {
+        let tool = request.tool.clone().ok_or_else(|| AppError::new("Missing tool in tool request"))?;
+        let args = request.args.clone().unwrap_or(serde_json::Value::Object(Default::default()));
+        let timeout_ms = request.timeout.unwrap_or(30000);
+        let ctx = crate::tool::context::ToolContext::new();
+        let tool_result = match state.run_with_timeout(timeout_ms, async { Ok::<_, AppError>(crate::tool::executor::execute_tool_with_session(&entry.session, &connection, &tool, &args, &ctx).await) }) {
+            Ok(result) => result,
+            Err(error) => crate::tool::result::ToolResult::fail(&tool, crate::tool::error::ToolError::new(crate::tool::error::ErrorCode::Timeout, error.to_string())),
+        };
+        let value = serde_json::to_value(&tool_result)?;
+        entry.last_used_at = Instant::now();
+        state.connections.insert(key, entry);
+        return Ok(DaemonResponse { ok: true, message: None, stdout: None, tool_result: Some(value) });
+    }
     let result = match request.operation.as_str() {
         "execute" => {
             let command = request
@@ -734,6 +779,7 @@ fn handle_daemon_stream<S: Read + Write>(
                 ok: true,
                 message: None,
                 stdout: Some(stdout),
+                tool_result: None,
             }
         }
         "upload" => {
@@ -755,6 +801,7 @@ fn handle_daemon_stream<S: Read + Write>(
                 ok: true,
                 message: None,
                 stdout: None,
+                tool_result: None,
             }
         }
         "download" => {
@@ -777,6 +824,7 @@ fn handle_daemon_stream<S: Read + Write>(
                 ok: true,
                 message: None,
                 stdout: None,
+                tool_result: None,
             }
         }
         _ => {
@@ -890,6 +938,7 @@ mod tests {
             ok: true,
             message: None,
             stdout: Some("A".repeat(200_000)),
+            tool_result: None,
         };
         let mut bytes = Vec::new();
         write_daemon_response(&mut bytes, &response).unwrap();

@@ -65,16 +65,8 @@ impl AppError {
         self.suppressed
     }
 
-    pub fn code(&self) -> &str {
-        &self.code
-    }
-
     pub fn exit_code(&self) -> i32 {
         self.exit_code
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
     }
 
     pub fn to_json(&self) -> Value {
@@ -122,7 +114,6 @@ mod tests {
     fn generic_errors_exit_one_and_have_stable_code() {
         let error = AppError::new("boom");
         assert_eq!(error.exit_code(), EXIT_GENERIC);
-        assert_eq!(error.code(), CODE_GENERIC);
         assert_eq!(error.to_json()["error"], "error");
         assert!(!error.is_suppressed());
     }

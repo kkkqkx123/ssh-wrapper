@@ -155,6 +155,43 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 json!(["pattern"]),
             ),
         },
+        ToolDefinition {
+            name: "upload",
+            description: "Upload a local file or directory to the remote host via SFTP.",
+            risk_level: ToolRiskLevel::Write,
+            input_schema: schema(
+                json!({
+                    "local_path": { "type": "string", "description": "Local file or directory path" },
+                    "remote_path": { "type": "string", "description": "Remote destination path" }
+                }),
+                json!(["local_path", "remote_path"]),
+            ),
+        },
+        ToolDefinition {
+            name: "download",
+            description: "Download a remote file or directory to the local machine via SFTP.",
+            risk_level: ToolRiskLevel::Write,
+            input_schema: schema(
+                json!({
+                    "remote_path": { "type": "string", "description": "Remote file or directory path" },
+                    "local_path": { "type": "string", "description": "Local destination path" }
+                }),
+                json!(["remote_path", "local_path"]),
+            ),
+        },
+        ToolDefinition {
+            name: "apply_patch",
+            description: "Apply a unified diff to the remote host (patch -p<n>). Path is the directory the patch applies in.",
+            risk_level: ToolRiskLevel::Write,
+            input_schema: schema(
+                json!({
+                    "path": { "type": "string", "description": "Remote directory the patch applies in" },
+                    "patch": { "type": "string", "description": "Unified diff text (git diff format)" },
+                    "strip": { "type": "integer", "description": "Strip level for patch -p (default 1)" }
+                }),
+                json!(["path", "patch"]),
+            ),
+        },
     ]
 }
 
@@ -169,7 +206,7 @@ mod tests {
     #[test]
     fn definitions_have_unique_names_and_schemas() {
         let definitions = tool_definitions();
-        assert!(definitions.len() >= 8);
+        assert!(definitions.len() >= 11);
         let mut names: Vec<&str> = definitions.iter().map(|def| def.name).collect();
         names.sort_unstable();
         names.dedup();
@@ -184,6 +221,9 @@ mod tests {
     fn find_tool_resolves_known_and_unknown() {
         assert!(find_tool("exec").is_some());
         assert!(find_tool("read_file").is_some());
+        assert!(find_tool("upload").is_some());
+        assert!(find_tool("download").is_some());
+        assert!(find_tool("apply_patch").is_some());
         assert!(find_tool("does_not_exist").is_none());
     }
 }

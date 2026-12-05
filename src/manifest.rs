@@ -150,10 +150,6 @@ impl GlobSet {
     pub fn matches(&self, path: &str) -> bool {
         self.patterns.iter().any(|pattern| pattern.matches(path))
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,13 +194,6 @@ impl PathFilter {
         let excluded = self.exclude.iter().any(|pattern| pattern.matches(relative));
         let included = self.include.iter().any(|pattern| pattern.matches(relative));
         excluded && !included
-    }
-}
-
-pub fn glob_match(pattern: &str, path: &str) -> bool {
-    match GlobPattern::new(pattern) {
-        Ok(compiled) => compiled.matches(path),
-        Err(_) => false,
     }
 }
 
@@ -529,14 +518,17 @@ mod tests {
 
     #[test]
     fn glob_matches_segments_and_subpaths() {
-        assert!(glob_match("target", "target"));
-        assert!(glob_match("target", "a/target/b"));
-        assert!(glob_match("**/*.toml", "Cargo.toml"));
-        assert!(glob_match("**/*.toml", "a/b/Cargo.toml"));
-        assert!(!glob_match("**/*.toml", "a/b/main.rs"));
-        assert!(glob_match("src/**", "src/a/b.rs"));
-        assert!(!glob_match("src/**", "other/a.rs"));
-        assert!(!glob_match("", "anything"));
+        let set = GlobSet::new(&["target".to_string()]).unwrap();
+        assert!(set.matches("target"));
+        assert!(set.matches("a/target/b"));
+        let toml = GlobSet::new(&["**/*.toml".to_string()]).unwrap();
+        assert!(toml.matches("Cargo.toml"));
+        assert!(toml.matches("a/b/Cargo.toml"));
+        assert!(!toml.matches("a/b/main.rs"));
+        let src = GlobSet::new(&["src/**".to_string()]).unwrap();
+        assert!(src.matches("src/a/b.rs"));
+        assert!(!src.matches("other/a.rs"));
+        assert!(GlobPattern::new("").is_err());
     }
 
     #[test]
@@ -554,8 +546,9 @@ mod tests {
         assert!(set.matches("a/b.so"));
         assert!(set.matches("lib/x/y"));
         assert!(!set.matches("lib.h"));
-        assert!(GlobSet::default().is_empty());
-        assert!(!GlobSet::default().matches("anything"));
+        let empty = GlobSet::default();
+        assert!(!empty.matches("anything"));
+        assert!(!GlobSet::new(&[]).unwrap().matches("anything"));
     }
 
     #[test]

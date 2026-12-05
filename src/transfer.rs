@@ -399,6 +399,18 @@ pub async fn upload_directory_with_session_async(
     result
 }
 
+pub async fn download_directory_with_session_async(
+    session: &client::Handle<RusshClient>,
+    connection: &Connection,
+    remote_dir: &str,
+    local_dir: &Path,
+) -> AppResult<()> {
+    let sftp = open_sftp_session(session, connection).await?;
+    let result = download_directory_with_sftp_async(&sftp, connection, remote_dir, local_dir).await;
+    let _ = sftp.close().await;
+    result
+}
+
 async fn upload_directory_with_sftp_async(
     sftp: &SftpSession,
     connection: &Connection,

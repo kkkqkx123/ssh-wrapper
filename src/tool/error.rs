@@ -1,9 +1,9 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Stable failure class of a tool invocation. Mirrors the model-visible
 /// error envelope so callers (CLI / agent / MCP) can branch on a code
 /// instead of parsing prose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     NotFound,
@@ -41,7 +41,7 @@ impl ErrorCode {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolError {
     pub code: ErrorCode,
     pub message: String,
@@ -58,11 +58,6 @@ impl ToolError {
             retryable: code.transient(),
             hint: None,
         }
-    }
-
-    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
-        self
     }
 
     pub fn retryable(mut self, retryable: bool) -> Self {

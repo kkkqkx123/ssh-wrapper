@@ -601,6 +601,9 @@ mod tests {
             allowed_local_paths,
             command_whitelist: Vec::new(),
             command_blacklist: Vec::new(),
+            tool_allowlist: Vec::new(),
+            tool_denylist: Vec::new(),
+            tool_remote_roots: Vec::new(),
         }
     }
 

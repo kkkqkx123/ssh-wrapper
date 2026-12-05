@@ -64,9 +64,21 @@ fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
         }
     }
 
-    let context = ToolContext::new(connection_name.clone())
-        .with_dry_run(cli.dry_run)
-        .with_timeout_ms(timeout_ms);
+    if !cli.global.no_cache {
+        match crate::daemon::request_daemon_tool(&cli.global.config_path, &connection_name, tool, &args_value, timeout_ms, cli.global.cache_ttl_ms) {
+            Ok(value) => {
+                let mut result: ToolResult = serde_json::from_value(value)?;
+                result.tool = tool.to_string();
+                return emit(&result, cli.json);
+            }
+            Err(error) => {
+                eprintln!("[tool] daemon unavailable ({error}), falling back to direct connection");
+            }
+        }
+    }
+
+    let context = ToolContext::new()
+        .with_dry_run(cli.dry_run);
     let host_key = HostKeyContext::for_connection(
         &cli.global.config_path,
         connection,

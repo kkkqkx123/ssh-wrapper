@@ -347,7 +347,6 @@ pub struct ExecOutcome {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
-    pub timed_out: bool,
     pub truncated: bool,
     pub duration_ms: u64,
     pub output_path: Option<String>,
@@ -394,21 +393,58 @@ pub async fn exec_capture(
     let mut stderr = Vec::new();
     let mut exit_status = None;
     let mut truncated = false;
+    let mut spill_path: Option<std::path::PathBuf> = None;
+    let mut spill_file: Option<std::fs::File> = None;
 
-    let keep = |buffer: &mut Vec<u8>, data: &[u8], truncated: &mut bool| {
-        if max_output_bytes == 0 || buffer.len() + data.len() <= max_output_bytes {
-            buffer.extend_from_slice(data);
-        } else {
-            let remaining = max_output_bytes.saturating_sub(buffer.len());
-            buffer.extend_from_slice(&data[..remaining.min(data.len())]);
-            *truncated = true;
+    let ensure_spill = |spill_path: &mut Option<std::path::PathBuf>, spill_file: &mut Option<std::fs::File>, buffered_stdout: &[u8], buffered_stderr: &[u8]| -> Option<()> {
+        if spill_file.is_some() {
+            return Some(());
         }
+        let tag = crate::utils::unique_tmp_tag();
+        let path = std::env::temp_dir().join(format!("ssh-wrapper-exec-{tag}.log"));
+        let mut file = std::fs::File::create(&path).ok()?;
+        use std::io::Write as _;
+        let _ = file.write_all(buffered_stdout);
+        let _ = file.write_all(b"\n--- stderr ---\n");
+        let _ = file.write_all(buffered_stderr);
+        *spill_path = Some(path);
+        *spill_file = Some(file);
+        Some(())
     };
 
     while let Some(msg) = channel.wait().await {
         match msg {
-            ChannelMsg::Data { data } => keep(&mut stdout, &data, &mut truncated),
-            ChannelMsg::ExtendedData { data, .. } => keep(&mut stderr, &data, &mut truncated),
+            ChannelMsg::Data { data } => {
+                if max_output_bytes == 0 || stdout.len() + data.len() <= max_output_bytes {
+                    stdout.extend_from_slice(&data);
+                } else {
+                    let remaining = max_output_bytes.saturating_sub(stdout.len());
+                    stdout.extend_from_slice(&data[..remaining.min(data.len())]);
+                    truncated = true;
+                    ensure_spill(&mut spill_path, &mut spill_file, &stdout, &stderr);
+                    if let Some(file) = spill_file.as_mut() {
+                        use std::io::Write as _;
+                        let _ = file.write_all(&data);
+                    }
+                }
+                if spill_file.is_some() && !truncated {
+                    truncated = true;
+                }
+            }
+            ChannelMsg::ExtendedData { data, .. } => {
+                if max_output_bytes == 0 || stderr.len() + data.len() <= max_output_bytes {
+                    stderr.extend_from_slice(&data);
+                } else {
+                    let remaining = max_output_bytes.saturating_sub(stderr.len());
+                    stderr.extend_from_slice(&data[..remaining.min(data.len())]);
+                    truncated = true;
+                    ensure_spill(&mut spill_path, &mut spill_file, &stdout, &stderr);
+                    if let Some(file) = spill_file.as_mut() {
+                        use std::io::Write as _;
+                        let _ = file.write_all(&data);
+                    }
+                }
+            }
             ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
             _ => {}
         }
@@ -417,10 +453,9 @@ pub async fn exec_capture(
         exit_code: exit_status.unwrap_or(0) as i32,
         stdout: String::from_utf8_lossy(&stdout).trim_end().to_string(),
         stderr: String::from_utf8_lossy(&stderr).trim_end().to_string(),
-        timed_out: false,
         truncated,
         duration_ms: started.elapsed().as_millis() as u64,
-        output_path: None,
+        output_path: spill_path.map(|item| item.to_string_lossy().to_string()),
     })
 }
 

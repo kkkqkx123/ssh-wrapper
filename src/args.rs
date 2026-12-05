@@ -441,6 +441,64 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
     })
 }
 
+#[derive(Debug)]
+pub struct McpServeCli {
+    pub config_path: std::path::PathBuf,
+    pub help: bool,
+    pub version: bool,
+    pub transport: String,
+    pub host: String,
+    pub port: u16,
+    pub profile: String,
+    pub allow_tools: Option<Vec<String>>,
+}
+
+pub fn parse_mcp_serve_args(argv: Vec<String>) -> AppResult<McpServeCli> {
+    let mut config_path = default_config_path();
+    let mut help = false;
+    let mut version = false;
+    let mut transport = "stdio".to_string();
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 9100;
+    let mut profile = "readonly".to_string();
+    let mut allow_tools: Option<Vec<String>> = None;
+    let mut iter = argv.into_iter();
+    while let Some(current) = iter.next() {
+        match current.as_str() {
+            "--help" | "-h" => help = true,
+            "--version" | "-v" => version = true,
+            "--transport" => {
+                transport = iter.next().ok_or_else(|| AppError::new("--transport is missing value"))?;
+            }
+            "--host" => {
+                host = iter.next().ok_or_else(|| AppError::new("--host is missing value"))?;
+            }
+            "--port" => {
+                let raw = iter.next().ok_or_else(|| AppError::new("--port is missing value"))?;
+                port = raw.parse::<u16>().map_err(|_| AppError::new("--port must be a valid port number"))?;
+            }
+            "--profile" => {
+                profile = iter.next().ok_or_else(|| AppError::new("--profile is missing value"))?;
+            }
+            "--allow-tools" => {
+                let raw = iter.next().ok_or_else(|| AppError::new("--allow-tools is missing value"))?;
+                let list: Vec<String> = raw.split(',').map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).collect();
+                allow_tools = Some(list);
+            }
+            "--config" => {
+                config_path = std::path::PathBuf::from(iter.next().ok_or_else(|| AppError::new("--config is missing path"))?);
+            }
+            other if other.starts_with("--") => {
+                return Err(AppError::new(format!("Unsupported parameters: {other}")));
+            }
+            other => {
+                return Err(AppError::new(format!("There are redundant location parameters: {other}")));
+            }
+        }
+    }
+    Ok(McpServeCli { config_path, help, version, transport, host, port, profile, allow_tools })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

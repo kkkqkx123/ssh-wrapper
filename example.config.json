@@ -47,6 +47,9 @@
       "(^|[;&|()\\s])rm(\\s|$)",
       "(^|[;&|()\\s])shutdown(\\s|$)",
       "(^|[;&|()\\s])reboot(\\s|$)"
-    ]
+    ],
+    "toolAllowlist": [],
+    "toolDenylist": [],
+    "toolRemoteRoots": []
   }
 ]

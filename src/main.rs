@@ -6,6 +6,7 @@ mod error;
 mod forward;
 mod known_hosts;
 mod manifest;
+mod mcp;
 mod shell;
 mod ssh;
 mod sync;
@@ -41,6 +42,7 @@ Commands:
   forward                  Local port forwarding (-L) to a remote host
   sync                     Project-level bundle/incremental/artifact sync
   tool                     Agent-callable remote tools (list / run, JSON output)
+  mcp-serve                Serve remote tools over MCP (stdio or streamable HTTP)
   stop-daemon              Stop the background daemon bound to the config
   help [command]           Show help for a command
   version                  Show version
@@ -285,18 +287,43 @@ Tools (see `tool list --json` for full schemas):
   remove      Remove a remote file/directory (write)
   grep        Search remote files with grep -rn (read_only)
   glob        Find remote files by name (read_only)
+  upload      Upload a local file/directory (write)
+  download    Download a remote file/directory (write)
+  apply_patch Apply a unified diff on the remote host (write)
 
 Contract:
   `tool run` exits 0 whenever the invocation itself succeeds, even if the tool
   fails; success/failure is reported in the JSON `success` field. The JSON shape
   is a ToolResult: {success, tool, exitCode, stdout, stderr, data, error,
-  durationMs, truncated, retryCount}.
+  durationMs, truncated, retryCount, outputPath?}.
 
 Examples:
   ssh-wrapper tool list --json
   ssh-wrapper tool run exec --conn myserver --args '{\"command\":\"uptime\"}' --json
   ssh-wrapper tool run read_file --conn myserver --args '{\"path\":\"~/.bashrc\"}' --json
   ssh-wrapper tool run exec --conn myserver --args '{\"command\":\"ls\"}' --dry-run
+";
+
+const HELP_MCP_SERVE: &str = "\
+ssh-wrapper mcp-serve - Serve remote tools over MCP (stdio or streamable HTTP).
+
+Usage:
+  ssh-wrapper mcp-serve [--transport stdio|http] [--host <host>] [--port <port>]
+                        [--profile readonly|full] [--allow-tools <a,b,c>]
+                        [--config <path>]
+
+Options:
+  --transport <mode>       stdio (default) or http (streamable HTTP on /mcp)
+  --host <host>            HTTP bind host (default 127.0.0.1, http mode only)
+  --port <port>            HTTP bind port (default 9100, http mode only)
+  --profile <profile>      readonly (default) exposes read tools only;
+                           full exposes all tools subject to --allow-tools
+  --allow-tools <list>     Comma-separated tool allow-list intersected with
+                           the profile (default: profile set)
+
+Notes:
+  - The MCP surface reuses the same tool registry as `tool list/run`.
+  - Protocol frames own stdout in stdio mode; logs go to stderr.
 ";
 
 fn main() {
@@ -326,6 +353,7 @@ fn run(argv: Vec<String>) -> AppResult<()> {
         "forward" => run_forward(args.to_vec()),
         "sync" => run_sync(args.to_vec()),
         "tool" => run_tool(args.to_vec()),
+        "mcp-serve" => run_mcp_serve(args.to_vec()),
         "stop-daemon" => run_stop_daemon(args.to_vec()),
         "__daemon" => run_daemon(args.to_vec()),
         _ => Err(AppError::new(format!(
@@ -351,6 +379,7 @@ fn print_help(name: &str) -> AppResult<()> {
         "forward" => HELP_FORWARD,
         "sync" => sync::HELP_SYNC,
         "tool" => HELP_TOOL,
+        "mcp-serve" => HELP_MCP_SERVE,
         "stop-daemon" => HELP_STOP_DAEMON,
         _ => {
             return Err(AppError::new(format!(
@@ -472,6 +501,41 @@ fn run_tool(argv: Vec<String>) -> AppResult<()> {
         return print_version();
     }
     tool::cli::run(cli)
+}
+
+fn run_mcp_serve(argv: Vec<String>) -> AppResult<()> {
+    let cli = args::parse_mcp_serve_args(argv)?;
+    if cli.help {
+        return print_help("mcp-serve");
+    }
+    if cli.version {
+        return print_version();
+    }
+    let policy = mcp::server::McpPolicy {
+        profile: mcp::profile::McpProfile::parse(&cli.profile),
+        enabled_tools: cli.allow_tools,
+    };
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|error| AppError::new(format!("Failed to create tokio runtime: {error}")))?;
+    match mcp::server::McpTransport::parse(&cli.transport) {
+        mcp::server::McpTransport::Stdio => {
+            runtime.block_on(mcp::server::run_stdio(cli.config_path, policy))
+                .map_err(|error| AppError::new(error.to_string()))?;
+        }
+        mcp::server::McpTransport::StreamableHttp => {
+            let token = tokio_util::sync::CancellationToken::new();
+            runtime.block_on(async {
+                let shutdown_token = token.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    shutdown_token.cancel();
+                });
+                mcp::server::run_http(cli.config_path, cli.host, cli.port, policy, token).await
+            })
+            .map_err(|error| AppError::new(error.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 fn run_upload(argv: Vec<String>) -> AppResult<()> {
