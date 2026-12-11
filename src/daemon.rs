@@ -6,7 +6,7 @@ use crate::transfer::{download_file_with_session_async, upload_file_with_session
 use crate::utils::home_dir;
 use crate::utils::{
     block_with_timeout, canonical_or_absolute, path_absolute, path_absolute_from, resolve_pty,
-    shell_single_quote, ConfigSnapshot,
+    ConfigSnapshot,
 };
 use russh::Disconnect;
 use serde::{Deserialize, Serialize};
@@ -743,12 +743,8 @@ fn handle_daemon_stream<S: Read + Write>(
             let command = request
                 .command
                 .ok_or_else(|| AppError::new("Missing command in execute request"))?;
-            let remote_command = match request.directory {
-                Some(directory) => {
-                    format!("cd -- {} && {}", shell_single_quote(&directory), command)
-                }
-                None => command,
-            };
+            let remote_command =
+                crate::utils::build_remote_exec(&command, request.directory.as_deref());
             let pty = resolve_pty(&connection, request.pty);
             let stdout_result = state.run_with_timeout(
                 request.timeout.unwrap_or(30000),

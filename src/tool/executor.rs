@@ -151,10 +151,7 @@ pub async fn execute_tool_with_session(
 
 fn build_exec_command(args: &Value) -> Result<String, ToolError> {
     let command = req_str(args, "command")?;
-    Ok(match opt_str(args, "directory") {
-        Some(directory) => format!("cd -- {} && {}", shell_single_quote(&directory), command),
-        None => command,
-    })
+    Ok(crate::utils::build_remote_exec(&command, opt_str(args, "directory").as_deref()))
 }
 
 fn build_exec_pty(args: &Value, connection: &Connection) -> bool {
@@ -470,10 +467,7 @@ async fn exec_tool(
         Ok(value) => value,
         Err(error) => return ToolResult::fail("exec", error),
     };
-    let remote_command = match opt_str(args, "directory") {
-        Some(directory) => format!("cd -- {} && {}", shell_single_quote(&directory), command),
-        None => command,
-    };
+    let remote_command = crate::utils::build_remote_exec(&command, opt_str(args, "directory").as_deref());
     let pty = opt_bool(args, "pty").unwrap_or_else(|| connection.pty.unwrap_or(false));
     run_shell_tool(
         configs,

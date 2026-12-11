@@ -402,7 +402,7 @@ pub async fn exec_capture(
         }
         let tag = crate::utils::unique_tmp_tag();
         let path = std::env::temp_dir().join(format!("ssh-wrapper-exec-{tag}.log"));
-        let mut file = std::fs::File::create(&path).ok()?;
+        let mut file = crate::utils::create_private_append(&path).ok()?;
         use std::io::Write as _;
         let _ = file.write_all(buffered_stdout);
         let _ = file.write_all(b"\n--- stderr ---\n");

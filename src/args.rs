@@ -159,18 +159,18 @@ pub fn parse_execute_args(argv: Vec<String>) -> AppResult<ExecuteArgs> {
     ensure_no_mixed(&command_file, &command_positional, "command")?;
     if command_option.is_some() && command_file.is_some() {
         return Err(AppError::new(
-            "command uses both--command and--command-file, just keep one",
+            "command uses both --command and --command-file, just keep one",
         ));
     }
     ensure_no_unknown_options(&args)?;
     ensure_no_extra_positionals(&args)?;
     let connection_name = connection_option.or(connection_positional).ok_or_else(|| {
-        AppError::new("The required parameter connectionName or command is missing. Use--help to view the instructions")
+        AppError::new("The required parameter connectionName or command is missing. Use --help to view the instructions")
     })?;
     let command = command_option.or(command_positional).unwrap_or_default();
     if command.is_empty() && command_file.is_none() {
         return Err(AppError::new(
-            "The required parameter connectionName or command is missing. Use--help to view the instructions",
+            "The required parameter connectionName or command is missing. Use --help to view the instructions",
         ));
     }
     let timeout_ms = match timeout_value {
@@ -218,7 +218,7 @@ pub fn take_bool_flag_pair(
     }
     if true_count == 1 && false_count == 1 {
         return Err(AppError::new(format!(
-            "Only one of {} and{} can be selected",
+            "Only one of {} and {} can be selected",
             true_name, false_name
         )));
     }
@@ -270,17 +270,17 @@ pub fn parse_transfer_args(argv: Vec<String>, mode: &str) -> AppResult<TransferA
     ensure_no_extra_positionals(&args)?;
     let Some(connection_name) = connection_name else {
         return Err(AppError::new(
-            "Required parameters are missing. Use--help to view instructions",
+            "Required parameters are missing. Use --help to view instructions",
         ));
     };
     let Some(local_path) = local_path else {
         return Err(AppError::new(
-            "Required parameters are missing. Use--help to view instructions",
+            "Required parameters are missing. Use --help to view instructions",
         ));
     };
     let Some(remote_path) = remote_path else {
         return Err(AppError::new(
-            "Required parameters are missing. Use--help to view instructions",
+            "Required parameters are missing. Use --help to view instructions",
         ));
     };
     Ok(TransferArgs {
@@ -563,7 +563,7 @@ mod tests {
             "pwd".into(),
         ])
         .unwrap_err();
-        assert!(err.to_string().contains("--pty and--no-pty"));
+        assert!(err.to_string().contains("--pty and --no-pty"));
     }
 
     #[test]
@@ -591,7 +591,7 @@ mod tests {
             "script.sh".into(),
         ])
         .unwrap_err();
-        assert!(err.to_string().contains("--command and--command-file"));
+        assert!(err.to_string().contains("--command and --command-file"));
     }
 
     #[test]

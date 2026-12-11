@@ -93,12 +93,12 @@ pub fn parse_forward_args(argv: Vec<String>) -> AppResult<ForwardArgs> {
     crate::args::ensure_no_extra_positionals(&args)?;
     let connection_name = connection_option.or(connection_positional).ok_or_else(|| {
         AppError::new(
-            "The required parameter connectionName is missing. Use--help to view the instructions",
+            "The required parameter connectionName is missing. Use --help to view the instructions",
         )
     })?;
     if forwards.is_empty() {
         return Err(AppError::new(
-            "At least one -L <localPort>:[<targetHost>:]<targetPort> forward is required. Use--help to view the instructions",
+            "At least one -L <localPort>:[<targetHost>:]<targetPort> forward is required. Use --help to view the instructions",
         ));
     }
     Ok(ForwardArgs {

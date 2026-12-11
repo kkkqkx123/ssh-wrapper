@@ -75,6 +75,30 @@ pub fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Builds the remote command for an exec call, prepending `cd -- '<dir>' &&`
+/// when a directory is given. The directory is single-quoted so it cannot inject
+/// shell syntax. Single source for the CLI, daemon and tool exec paths.
+pub fn build_remote_exec(command: &str, directory: Option<&str>) -> String {
+    match directory {
+        Some(directory) => format!("cd -- {} && {}", shell_single_quote(directory), command),
+        None => command.to_string(),
+    }
+}
+
+/// Creates (or appends to) an owner-only file (unix mode 0600). Used for
+/// sensitive scratch such as spilled command output that may contain secrets and
+/// must not be world-readable in a shared temp dir.
+pub fn create_private_append(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 pub fn shell_remote_path(value: &str) -> String {
     if let Some(rest) = value.strip_prefix("~/") {
         format!("\"$HOME\"/{}", shell_single_quote(rest))
@@ -318,7 +342,13 @@ pub fn run_with_timeout<T, F>(timeout_ms: u64, future: F) -> AppResult<T>
 where
     F: std::future::Future<Output = AppResult<T>>,
 {
-    let runtime = tokio::runtime::Runtime::new()
+    // A blocking caller only drives one future to completion, so a current-thread
+    // runtime is sufficient and much cheaper to build than a multi-thread runtime
+    // (no per-call worker-thread pool). It is still created per call and dropped
+    // afterwards, preserving the "connection lives with the call" lifecycle.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|error| AppError::new(format!("Failed to create tokio runtime: {}", error)))?;
     block_with_timeout(&runtime, timeout_ms, future)
 }
@@ -721,5 +751,30 @@ mod tests {
         assert!(!FileLockGuard::is_locked_by_other(&path).unwrap());
         let second = FileLockGuard::try_acquire(&path).unwrap().unwrap();
         drop(second);
+    }
+
+    #[test]
+    fn build_remote_exec_quotes_directory() {
+        assert_eq!(build_remote_exec("pwd", None), "pwd");
+        assert_eq!(build_remote_exec("pwd", Some("/tmp/x")), "cd -- '/tmp/x' && pwd");
+        assert_eq!(build_remote_exec("pwd", Some("a b")), "cd -- 'a b' && pwd");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_append_uses_owner_only_permissions() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spill.log");
+        {
+            let mut file = create_private_append(&path).unwrap();
+            file.write_all(b"secret").unwrap();
+        }
+        let mode = std::fs::metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

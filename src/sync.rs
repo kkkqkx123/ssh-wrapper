@@ -60,8 +60,8 @@ Options:
   --all                  incremental: sync the entire tracked tree
   --ref <ref>            bundle: git ref to export (HEAD, branch, commit)
   --dry-run              Print planned operations without changing the remote host
-  --if-changed           incremental: exit 0 and report changed=false when
-                         there is nothing to sync (CI-friendly)
+  --if-changed           incremental: when there is nothing to sync, exit 0,
+                         report changed=false and skip post commands (CI-friendly)
   --allow-delete         Required for delete=mirror
   --yes                  Do not prompt before deleting remote files
   --keep-prev            bundle swap: keep the previous tree for rollback
@@ -770,7 +770,7 @@ async fn run_sync_body(
             return Err(AppError::new(format!("Unsupported sync mode: {}", other)));
         }
     };
-    if should_run_hooks(&cli.mode, cli.dry_run) {
+    if should_run_post_hooks(&cli.mode, cli.dry_run, cli.if_changed, summary.changed) {
         run_commands(session, connection, &profile.post_commands).await?;
     }
     Ok(summary)
@@ -778,6 +778,13 @@ async fn run_sync_body(
 
 fn should_run_hooks(mode: &str, dry_run: bool) -> bool {
     mode != "status" && !dry_run
+}
+
+/// Post-transfer hooks run only for real mutating runs. `--if-changed` further
+/// suppresses them when the run reported no changes, so idempotent CI re-runs
+/// do not trigger restarts on a no-op sync.
+fn should_run_post_hooks(mode: &str, dry_run: bool, if_changed: bool, changed: bool) -> bool {
+    should_run_hooks(mode, dry_run) && !(if_changed && !changed)
 }
 
 async fn run_commands(
@@ -944,6 +951,13 @@ async fn incremental_mode(
         }
         let local = manifest::scan_local(&root, &filter, false)?;
         let remote_files = read_remote_file_set(session, connection, &remote_root).await?;
+        if let Some(warning) =
+            mirror_first_run_warning(previous_fingerprint.is_some(), remote_files.len(), cli.all)
+        {
+            if !cli.json {
+                eprintln!("{}", warning);
+            }
+        }
         deletes = mirror_deletes(&remote_files, &local, &preserve);
         if source == "git" {
             let changes = manifest::git_changes(&root, cli.since.as_deref(), cli.all, &filter)?;
@@ -1342,6 +1356,29 @@ fn mirror_deletes(
         .filter(|relative| !preserve.matches(relative))
         .cloned()
         .collect()
+}
+
+/// Guard against a surprising first `delete=mirror` run: when the remote root
+/// has no manifest baseline yet but already contains files, the change set is
+/// computed from git only, so files present locally but absent from the git
+/// change set would otherwise be silently deleted. Surface a loud warning (the
+/// human `--allow-delete` gate still applies) so operators run `--all` or
+/// `--dry-run` first.
+fn mirror_first_run_warning(
+    has_baseline: bool,
+    remote_file_count: usize,
+    all: bool,
+) -> Option<String> {
+    if !has_baseline && remote_file_count > 0 && !all {
+        Some(format!(
+            "[sync] warning: delete=mirror with no remote manifest baseline and {} existing remote \
+             file(s). Only git-changed files are uploaded this run; run `sync incremental --all` \
+             first, or `--dry-run` to review the deletion set before applying.",
+            remote_file_count
+        ))
+    } else {
+        None
+    }
 }
 
 async fn read_remote_manifest(
@@ -2170,5 +2207,22 @@ mod tests {
         let mut c = a.clone();
         c.bundle.keep_packages = 0;
         assert!(reject_shared_staging_for_bundle(&file, &c, "a", "bundle", false).is_ok());
+    }
+
+    #[test]
+    fn post_hooks_skipped_on_noop_when_if_changed() {
+        assert!(should_run_post_hooks("incremental", false, false, true));
+        assert!(!should_run_post_hooks("incremental", false, true, false));
+        assert!(should_run_post_hooks("incremental", false, true, true));
+        assert!(!should_run_post_hooks("status", false, false, true));
+        assert!(!should_run_post_hooks("incremental", true, false, true));
+    }
+
+    #[test]
+    fn mirror_first_run_guard_warns_without_baseline() {
+        assert!(mirror_first_run_warning(false, 5, false).is_some());
+        assert!(mirror_first_run_warning(false, 0, false).is_none());
+        assert!(mirror_first_run_warning(true, 5, false).is_none());
+        assert!(mirror_first_run_warning(false, 5, true).is_none());
     }
 }

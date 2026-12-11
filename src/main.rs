@@ -465,16 +465,7 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
     let connection = find_connection(&configs, &parsed.connection_name)?;
     let command = resolve_execute_command(&configs, &parsed)?;
     config::validate_command(connection, &command)?;
-    let remote_command = match parsed.directory {
-        Some(ref directory) => {
-            format!(
-                "cd -- {} && {}",
-                utils::shell_single_quote(directory),
-                command
-            )
-        }
-        None => command.clone(),
-    };
+    let remote_command = utils::build_remote_exec(&command, parsed.directory.as_deref());
     let result = if parsed.global.no_cache {
         let host_key = known_hosts::HostKeyContext::for_connection(
             &parsed.global.config_path,
