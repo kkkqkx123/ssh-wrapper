@@ -5,12 +5,14 @@ use crate::ssh::connect_russh;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
+#[derive(Debug)]
 pub struct ForwardSpec {
     pub local_port: u16,
     pub target_host: String,
     pub target_port: u16,
 }
 
+#[derive(Debug)]
 pub struct ForwardArgs {
     pub global: GlobalArgs,
     pub connection_name: String,
@@ -84,7 +86,7 @@ pub fn parse_forward_args(argv: Vec<String>) -> AppResult<ForwardArgs> {
     let mut args = global.args.clone();
     let connection_option = crate::args::take_option(&mut args, &["--connection", "-c"])?;
     let mut forwards = Vec::new();
-    while let Some(spec) = crate::args::take_option(&mut args, &["--local", "-L"])? {
+    for spec in crate::args::take_all_options(&mut args, &["--local", "-L"])? {
         forwards.push(parse_forward_spec(&spec)?);
     }
     let connection_positional = crate::args::take_positional(&mut args, "connectionName")?;
@@ -93,12 +95,14 @@ pub fn parse_forward_args(argv: Vec<String>) -> AppResult<ForwardArgs> {
     crate::args::ensure_no_extra_positionals(&args)?;
     let connection_name = connection_option.or(connection_positional).ok_or_else(|| {
         AppError::new(
-            "The required parameter connectionName is missing. Use --help to view the instructions",
+            "connectionName is required (pass it as a positional argument or with --connection); \
+             see --help for details",
         )
     })?;
     if forwards.is_empty() {
         return Err(AppError::new(
-            "At least one -L <localPort>:[<targetHost>:]<targetPort> forward is required. Use --help to view the instructions",
+            "At least one -L <localPort>:[<targetHost>:]<targetPort> forward is required. \
+             Use --help to view the instructions",
         ));
     }
     Ok(ForwardArgs {
@@ -200,4 +204,31 @@ async fn forward_session(
         task.abort();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_forward_accepts_repeated_local_flags() {
+        let parsed = parse_forward_args(vec![
+            "-L".into(),
+            "15432:localhost:5432".into(),
+            "-L".into(),
+            "8080:web:80".into(),
+            "bastion".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.connection_name, "bastion");
+        assert_eq!(parsed.forwards.len(), 2);
+        assert_eq!(parsed.forwards[0].local_port, 15432);
+        assert_eq!(parsed.forwards[1].target_host, "web");
+    }
+
+    #[test]
+    fn parse_forward_requires_at_least_one_mapping() {
+        let error = parse_forward_args(vec!["bastion".into()]).unwrap_err();
+        assert!(error.to_string().contains("At least one -L"));
+    }
 }

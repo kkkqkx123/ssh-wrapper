@@ -150,24 +150,23 @@ pub fn default_config_path() -> PathBuf {
         .join("config.json")
 }
 
-pub fn init_config() -> AppResult<()> {
-    let target = default_config_path();
-    if target.exists() {
+const EXAMPLE_CONFIG_TEMPLATE: &str = include_str!("../example.config.json");
+
+pub fn init_config(target: &Path, force: bool) -> AppResult<()> {
+    if target.exists() && !force {
         return Err(AppError::new(format!(
-            "Config file already exists: {}",
+            "Config file already exists: {}. Use --force to overwrite it",
             target.display()
         )));
     }
-    let source = crate::utils::project_root()?.join("example.config.json");
-    fs::create_dir_all(
-        target
-            .parent()
-            .ok_or_else(|| AppError::new("Failed to determine config directory"))?,
-    )?;
-    fs::copy(&source, &target).map_err(|error| {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(target, EXAMPLE_CONFIG_TEMPLATE).map_err(|error| {
         AppError::new(format!(
-            "Failed to copy example config from {} to {}: {}",
-            source.display(),
+            "Failed to write config to {}: {}",
             target.display(),
             error
         ))
@@ -819,5 +818,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(connection.allowed_local_paths, vec!["./tmp", "./dist"]);
+    }
+
+    #[test]
+    fn init_config_writes_embedded_template() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("nested/config.json");
+        init_config(&target, false).unwrap();
+        let body = fs::read_to_string(&target).unwrap();
+        assert!(body.contains("host"));
+        assert!(body.contains("username"));
+    }
+
+    #[test]
+    fn init_config_requires_force_to_overwrite() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("config.json");
+        fs::write(&target, "original").unwrap();
+        let error = init_config(&target, false).unwrap_err();
+        assert!(error.to_string().contains("--force"));
+        init_config(&target, true).unwrap();
+        assert_ne!(fs::read_to_string(&target).unwrap(), "original");
     }
 }

@@ -33,8 +33,8 @@ Usage:
   ssh-wrapper <command> [options]
 
 Commands:
-  init-config              Create the default config file from example.config.json
-  list (sshls)             List configured connections as a JSON array
+  init-config              Create the config file from the bundled example
+  list (sshls)             List configured connections as JSON
   exec (sshx)              Execute a command on a remote host
   upload (sshupload)       Upload a local file/directory to a remote host (resumable)
   download (sshdownload)   Download a remote file/directory to the local machine
@@ -47,19 +47,55 @@ Commands:
   help [command]           Show help for a command
   version                  Show version
 
+  sshls, sshx, sshupload and sshdownload are legacy aliases of the commands above.
+
 Global options:
   --config <path>          Config file path (default: ~/.agent-ssh-cli/config.json,
                            or $AGENT_SSH_CONFIG)
   --no-cache               Bypass the daemon; open a fresh SSH connection per request
   --cache-ttl <ms>         Daemon connection pool TTL in milliseconds (default: 180000)
   --insecure-skip-host-key Skip host key verification (INSECURE, debugging only)
-  --json                   Emit structured JSON output (used by the tool subcommand)
   -h, --help               Show help
   -v, --version            Show version
 
-Host keys are verified against <config dir>/known_hosts.json (trust on first use).
-Global options must appear before positional arguments.
+Notes:
+  - Host keys are verified against <config dir>/known_hosts.json (trust on first use).
+  - --json is supported only by `tool` and `sync`; other commands use text output.
+  - For list/exec/upload/download/shell/forward/stop-daemon, global options must
+    appear before positional arguments. tool, sync and mcp-serve accept them anywhere.
+
+Exit codes:
+  0 success   1 generic error   4 sync concurrency conflict (lock/lease/baseline)
+  `shell` passes the remote exit code through. `tool run` exits 0 when the call
+  itself succeeds; inspect the JSON `success` field for the tool outcome.
+
 Run `ssh-wrapper help <command>` for command details.
+";
+
+const HELP_INIT_CONFIG: &str = "\
+ssh-wrapper init-config - Create the config file from the bundled example.
+
+Usage:
+  ssh-wrapper init-config [options]
+
+Options:
+  --config <path>          Target config file (default: ~/.agent-ssh-cli/config.json,
+                           or $AGENT_SSH_CONFIG)
+  --force                  Overwrite an existing config file
+  -h, --help               Show help
+  -v, --version            Show version
+
+Notes:
+  - The example is embedded in the binary, so no source checkout is required.
+  - An existing file is kept unless --force is passed.
+";
+
+const HELP_VERSION: &str = "\
+ssh-wrapper version - Show the version.
+
+Usage:
+  ssh-wrapper version
+  ssh-wrapper -v
 ";
 
 const HELP_LIST: &str = "\
@@ -69,7 +105,9 @@ Usage:
   ssh-wrapper list [options]
 
 Options:
-  See global options (--config, --no-cache, --cache-ttl, -h/--help, -v/--version).
+  --config <path>          Config file path
+  -h, --help               Show help
+  -v, --version            Show version
 
 Output:
   A JSON array where each item contains: name, host, port, username.
@@ -99,7 +137,7 @@ Options:
       --no-pty             Do not request a PTY for this execution
 
 Global options:
-  --config, --no-cache, --cache-ttl, --insecure-skip-host-key, --json,
+  --config, --no-cache, --cache-ttl, --insecure-skip-host-key,
   -h/--help, -v/--version
   Global options must appear before positional arguments.
 
@@ -133,7 +171,7 @@ Options:
   -r, --remote <path>      Remote file or directory path
 
 Global options:
-  --config, --no-cache, --cache-ttl, --insecure-skip-host-key, --json,
+  --config, --no-cache, --cache-ttl, --insecure-skip-host-key,
   -h/--help, -v/--version
   Global options must appear before positional arguments.
 
@@ -167,7 +205,7 @@ Options:
   -r, --remote <path>      Remote file or directory path
 
 Global options:
-  --config, --no-cache, --cache-ttl, --insecure-skip-host-key, --json,
+  --config, --no-cache, --cache-ttl, --insecure-skip-host-key,
   -h/--help, -v/--version
   Global options must appear before positional arguments.
 
@@ -188,9 +226,10 @@ ssh-wrapper stop-daemon - Stop the background daemon bound to the config.
 Usage:
   ssh-wrapper stop-daemon [options]
 
-Global options:
-  --config, --no-cache, --cache-ttl, --insecure-skip-host-key, --json,
-  -h/--help, -v/--version
+Options:
+  --config <path>          Config file path
+  -h, --help               Show help
+  -v, --version            Show version
 
 Notes:
   - The daemon keeps pooled SSH connections alive and exits automatically
@@ -211,7 +250,7 @@ Options:
   -d, --directory <dir>    Working directory to cd into after login
 
 Global options:
-  --config, --insecure-skip-host-key, --json, -h/--help, -v/--version
+  --config, --insecure-skip-host-key, -h/--help, -v/--version
   Global options must appear before positional arguments.
 
 Notes:
@@ -244,7 +283,7 @@ Options:
                            an arbitrary host reachable from the remote host.
 
 Global options:
-  --config, --insecure-skip-host-key, --json, -h/--help, -v/--version
+  --config, --insecure-skip-host-key, -h/--help, -v/--version
   Global options must appear before positional arguments.
 
 Notes:
@@ -257,6 +296,7 @@ Notes:
 Examples:
   ssh-wrapper forward -L 15432:localhost:5432 mydb
   ssh-wrapper forward -L 8080:internal-service:80 myserver
+  ssh-wrapper forward -L 5432:db:5432 -L 6379:cache:6379 bastion
 ";
 
 const HELP_TOOL: &str = "\
@@ -264,7 +304,7 @@ ssh-wrapper tool - Agent-callable remote tools over SSH (structured JSON).
 
 Usage:
   ssh-wrapper tool list [--json]
-  ssh-wrapper tool run <tool> --conn <name> --args-stdin [--json] [--dry-run]
+  ssh-wrapper tool run <tool> --conn <name> [--args-stdin] [--json] [--dry-run]
                             [--timeout <ms>] [--max-output-bytes <n>] [--config <path>] [--no-cache]
   ssh-wrapper tool schema <tool>
 
@@ -275,7 +315,8 @@ Actions:
 
 Options:
   --conn, --connection -c  Connection name (required for run)
-  --args-stdin             Read the JSON argument object from stdin (empty input means an empty object)
+  --args-stdin             Read the JSON argument object from stdin (optional;
+                           absent or empty input means an empty object)
   --json                   Emit structured JSON instead of human-readable text
   --dry-run                Validate tool + arguments without executing
   -t, --timeout <ms>       Overall timeout in milliseconds (default 30000)
@@ -301,6 +342,10 @@ Contract:
   durationMs, truncated, retryCount, outputPath?}. `stdout`/`stderr` are always
   present. Tools are fail-closed: a connection without an explicit
   `toolAllowlist` entry denies every tool run.
+
+Timeout precedence:
+  --timeout wins when provided; otherwise the argument object's timeout_ms is
+  used; otherwise the 30000 ms default applies.
 
 Examples:
   ssh-wrapper tool list --json
@@ -350,7 +395,7 @@ fn run(argv: Vec<String>) -> AppResult<()> {
         "--help" | "-h" => print_help("ssh-wrapper"),
         "--version" | "-v" | "version" => print_version(),
         "help" => print_help(args.first().map(String::as_str).unwrap_or("ssh-wrapper")),
-        "init-config" => config::init_config(),
+        "init-config" => run_init_config(args.to_vec()),
         "list" | "sshls" => run_list(args.to_vec()),
         "exec" | "sshx" => run_exec(args.to_vec()),
         "upload" | "sshupload" => run_upload(args.to_vec()),
@@ -374,9 +419,11 @@ fn print_version() -> AppResult<()> {
     Ok(())
 }
 
-fn print_help(name: &str) -> AppResult<()> {
-    let help = match name {
+fn help_text(name: &str) -> AppResult<&'static str> {
+    Ok(match name {
         "ssh-wrapper" => HELP_SSH_WRAPPER,
+        "init-config" => HELP_INIT_CONFIG,
+        "version" => HELP_VERSION,
         "list" | "sshls" => HELP_LIST,
         "exec" | "sshx" => HELP_EXEC,
         "upload" | "sshupload" => HELP_UPLOAD,
@@ -393,9 +440,23 @@ fn print_help(name: &str) -> AppResult<()> {
                 name
             )))
         }
-    };
-    println!("{}", help.trim());
+    })
+}
+
+fn print_help(name: &str) -> AppResult<()> {
+    println!("{}", help_text(name)?.trim());
     Ok(())
+}
+
+fn run_init_config(argv: Vec<String>) -> AppResult<()> {
+    let parsed = args::parse_init_config_args(argv)?;
+    if parsed.help {
+        return print_help("init-config");
+    }
+    if parsed.version {
+        return print_version();
+    }
+    config::init_config(&parsed.config_path, parsed.force)
 }
 
 fn run_list(argv: Vec<String>) -> AppResult<()> {
@@ -406,9 +467,10 @@ fn run_list(argv: Vec<String>) -> AppResult<()> {
     if global.version {
         return print_version();
     }
+    args::reject_unsupported_global("list", &global, false, false, false)?;
     if !global.args.is_empty() {
         return Err(AppError::new(format!(
-            "There are redundant location parameters: {}",
+            "Unexpected extra positional arguments: {}",
             global.args.join(" ")
         )));
     }
@@ -441,9 +503,10 @@ fn run_stop_daemon(argv: Vec<String>) -> AppResult<()> {
     if global.version {
         return print_version();
     }
+    args::reject_unsupported_global("stop-daemon", &global, false, false, false)?;
     if !global.args.is_empty() {
         return Err(AppError::new(format!(
-            "There are redundant location parameters: {}",
+            "Unexpected extra positional arguments: {}",
             global.args.join(" ")
         )));
     }
@@ -460,6 +523,7 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
     if parsed.global.version {
         return print_version();
     }
+    args::warn_if_insecure(&parsed.global);
     prepare_connection_config(&parsed.global.config_path, &parsed.connection_name)?;
     let configs = load_config_for_connection(&parsed.global.config_path, &parsed.connection_name)?;
     let connection = find_connection(&configs, &parsed.connection_name)?;
@@ -497,6 +561,7 @@ fn run_tool(argv: Vec<String>) -> AppResult<()> {
     if cli.global.version {
         return print_version();
     }
+    args::warn_if_insecure(&cli.global);
     tool::cli::run(cli)
 }
 
@@ -543,6 +608,7 @@ fn run_upload(argv: Vec<String>) -> AppResult<()> {
     if parsed.global.version {
         return print_version();
     }
+    args::warn_if_insecure(&parsed.global);
     prepare_connection_config(&parsed.global.config_path, &parsed.connection_name)?;
     let configs = load_config_for_connection(&parsed.global.config_path, &parsed.connection_name)?;
     let connection = find_connection(&configs, &parsed.connection_name)?;
@@ -576,6 +642,8 @@ fn run_shell(argv: Vec<String>) -> AppResult<()> {
     if parsed.global.version {
         return print_version();
     }
+    args::reject_unsupported_global("shell", &parsed.global, false, false, true)?;
+    args::warn_if_insecure(&parsed.global);
     prepare_connection_config(&parsed.global.config_path, &parsed.connection_name)?;
     let configs = load_config_for_connection(&parsed.global.config_path, &parsed.connection_name)?;
     let connection = find_connection(&configs, &parsed.connection_name)?;
@@ -599,6 +667,8 @@ fn run_forward(argv: Vec<String>) -> AppResult<()> {
     if parsed.global.version {
         return print_version();
     }
+    args::reject_unsupported_global("forward", &parsed.global, false, false, true)?;
+    args::warn_if_insecure(&parsed.global);
     prepare_connection_config(&parsed.global.config_path, &parsed.connection_name)?;
     let configs = load_config_for_connection(&parsed.global.config_path, &parsed.connection_name)?;
     let connection = find_connection(&configs, &parsed.connection_name)?;
@@ -618,6 +688,7 @@ fn run_download(argv: Vec<String>) -> AppResult<()> {
     if parsed.global.version {
         return print_version();
     }
+    args::warn_if_insecure(&parsed.global);
     prepare_connection_config(&parsed.global.config_path, &parsed.connection_name)?;
     let configs = load_config_for_connection(&parsed.global.config_path, &parsed.connection_name)?;
     let connection = find_connection(&configs, &parsed.connection_name)?;
@@ -637,7 +708,6 @@ fn run_download(argv: Vec<String>) -> AppResult<()> {
             connection,
             &parsed.remote_path,
             &local_path,
-            30000,
             &host_key,
         )?;
     } else {
@@ -645,4 +715,40 @@ fn run_download(argv: Vec<String>) -> AppResult<()> {
     }
     println!("File downloaded successfully");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_public_command_has_help_text() {
+        for name in [
+            "ssh-wrapper",
+            "init-config",
+            "version",
+            "list",
+            "sshls",
+            "exec",
+            "sshx",
+            "upload",
+            "sshupload",
+            "download",
+            "sshdownload",
+            "shell",
+            "forward",
+            "sync",
+            "tool",
+            "mcp-serve",
+            "stop-daemon",
+        ] {
+            let text = help_text(name).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(!text.trim().is_empty(), "{name} help is empty");
+        }
+    }
+
+    #[test]
+    fn help_text_rejects_unknown_command() {
+        assert!(help_text("bogus").is_err());
+    }
 }

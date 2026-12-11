@@ -563,7 +563,6 @@ pub fn download_file(
     connection: &Connection,
     remote_path: &str,
     local_path: &Path,
-    _timeout_ms: u64,
     host_key: &crate::known_hosts::HostKeyContext,
 ) -> AppResult<()> {
     let runtime = tokio::runtime::Runtime::new()

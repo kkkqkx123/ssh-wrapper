@@ -155,7 +155,11 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
             "-h" | "--help" => cli.global.help = true,
             "-v" | "--version" => cli.global.version = true,
             "--json" => cli.json = true,
-            "--no-cache" => cli.global.no_cache = true,
+            "--no-cache" => {
+                return Err(AppError::new(
+                    "--no-cache is not supported by sync; sync always opens a direct connection",
+                ))
+            }
             "--insecure-skip-host-key" => cli.global.insecure_skip_host_key = true,
             "--dry-run" => cli.dry_run = true,
             "--all" => cli.all = true,
@@ -171,12 +175,9 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
                 cli.sync_config = Some(PathBuf::from(take_value(&mut iter, "--sync-config")?));
             }
             "--cache-ttl" => {
-                let value = take_value(&mut iter, "--cache-ttl")?;
-                let ttl = crate::utils::normalize_positive_u64(
-                    &value,
-                    "cache-ttl must be a positive integer milliseconds value",
-                )?;
-                cli.global.cache_ttl_ms = Some(ttl);
+                return Err(AppError::new(
+                    "--cache-ttl is not supported by sync; sync does not use the daemon",
+                ))
             }
             "--since" => cli.since = Some(take_value(&mut iter, "--since")?),
             "--ref" => cli.git_ref = Some(take_value(&mut iter, "--ref")?),
@@ -487,6 +488,7 @@ pub fn run(cli: SyncCli) -> AppResult<()> {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    crate::args::warn_if_insecure(&cli.global);
     let json = cli.json;
     match run_inner(cli) {
         Ok(()) => Ok(()),

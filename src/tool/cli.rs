@@ -67,6 +67,18 @@ fn read_args_value(cli: &ToolCli) -> AppResult<Value> {
     Ok(value)
 }
 
+/// Explicit CLI `--timeout` wins; otherwise the argument object may carry
+/// `timeout_ms`; otherwise the built-in default applies.
+fn resolve_timeout(cli_timeout: Option<u64>, args: &Value) -> u64 {
+    if let Some(value) = cli_timeout {
+        return value;
+    }
+    args.get("timeout_ms")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_TOOL_TIMEOUT_MS)
+}
+
 fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
     let connection_name = cli
         .connection_name
@@ -79,12 +91,7 @@ fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
     let configs = load_config_for_connection(&cli.global.config_path, &connection_name)?;
     let connection = find_connection(&configs, &connection_name)?;
 
-    let mut timeout_ms = cli.timeout_ms.unwrap_or(DEFAULT_TOOL_TIMEOUT_MS);
-    if let Some(value) = args_value.get("timeout_ms").and_then(Value::as_u64) {
-        if value > 0 {
-            timeout_ms = value;
-        }
-    }
+    let timeout_ms = resolve_timeout(cli.timeout_ms, &args_value);
 
     if !cli.global.no_cache {
         match crate::daemon::request_daemon_tool(&cli.global.config_path, &connection_name, tool, &args_value, timeout_ms, cli.global.cache_ttl_ms, cli.dry_run, cli.max_output_bytes) {
@@ -156,4 +163,29 @@ fn emit(result: &ToolResult, json: bool) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn explicit_cli_timeout_wins_over_argument_timeout() {
+        assert_eq!(resolve_timeout(Some(1000), &json!({"timeout_ms": 5000})), 1000);
+    }
+
+    #[test]
+    fn argument_timeout_is_used_when_cli_timeout_is_absent() {
+        assert_eq!(resolve_timeout(None, &json!({"timeout_ms": 5000})), 5000);
+    }
+
+    #[test]
+    fn zero_or_missing_timeout_falls_back_to_default() {
+        assert_eq!(
+            resolve_timeout(None, &json!({"timeout_ms": 0})),
+            DEFAULT_TOOL_TIMEOUT_MS
+        );
+        assert_eq!(resolve_timeout(None, &json!({})), DEFAULT_TOOL_TIMEOUT_MS);
+    }
 }
