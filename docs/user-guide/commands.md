@@ -64,8 +64,10 @@ Directories are transferred recursively in both directions and missing parent
 directories are created. Uploads move in 1 MiB chunks through
 `<remotePath>.part`, verify the size, then rename into place, so an interrupted
 transfer resumes from the transferred offset (the `.part` name is fixed).
-Uploads skip `*.part` and `*.part.meta`. Downloads have no overall timeout and
-report progress on stderr. Local paths must satisfy `allowedLocalPaths`.
+Uploads skip `*.part` and `*.part.meta`. On the daemon path both transfers run
+under a long overall cap (24 h) instead of the 30 s exec default, and pooled
+downloads report progress on stderr; a `--no-cache` download has no overall
+timeout. Local paths must satisfy `allowedLocalPaths`.
 
 ## shell
 

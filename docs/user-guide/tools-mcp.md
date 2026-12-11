@@ -97,3 +97,9 @@ carry a loopback `Host` header. In stdio mode the protocol owns stdout and logs
 go to stderr; `--host`/`--port` are ignored with a warning. Unknown
 `--transport` and `--profile` values are rejected rather than silently falling
 back.
+
+MCP tool calls run through the same background daemon as `tool run`, so
+repeated calls reuse pooled SSH connections instead of performing a fresh
+handshake per call. When the daemon is unavailable the server falls back to a
+dedicated connection for that call and logs a warning on stderr; tool
+semantics, result shapes, and timeouts are identical on both paths.

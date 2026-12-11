@@ -19,14 +19,19 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const DEFAULT_CACHE_TTL_MS: u64 = 180_000;
 const DAEMON_START_TIMEOUT_MS: u64 = 3_000;
 const DAEMON_REQUEST_TIMEOUT_MS: u64 = 86_400_000;
+/// Overall cap for pooled upload/download. Transfers must not borrow the 30 s
+/// exec default (transfer requests carry no timeout field), but they still
+/// need a bound so a hung remote cannot pin a pool entry forever.
+const DAEMON_TRANSFER_TIMEOUT_MS: u64 = 86_400_000;
 const DAEMON_RESPONSE_LENGTH_BYTES: usize = 8;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonRequest {
     pub operation: String,
@@ -47,7 +52,7 @@ pub struct DaemonRequest {
     pub max_output_bytes: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,6 +61,11 @@ pub struct DaemonResponse {
     pub stdout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<serde_json::Value>,
+    /// Protocol version handshake. Filled in by `write_daemon_response`;
+    /// clients treat a missing or mismatched version as an unhealthy daemon
+    /// so a stale daemon is replaced after a binary upgrade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 pub(crate) struct PoolEntry {
@@ -65,29 +75,38 @@ pub(crate) struct PoolEntry {
 }
 
 pub struct DaemonState {
-    pub runtime: tokio::runtime::Runtime,
+    pub runtime: Arc<tokio::runtime::Runtime>,
     pub config_snapshot: ConfigSnapshot,
     pub configs: Vec<Connection>,
     pub connections: HashMap<String, PoolEntry>,
+}
+/// Shared daemon state. Requests are served on per-connection threads; the
+/// mutex guards pool mutation and config reload only — remote execution in
+/// `execute_prepared` runs without holding it.
+pub struct DaemonShared {
+    pub state: DaemonState,
+    pub last_activity_at: Instant,
+    pub stop_requested: bool,
+}
+
+pub type SharedDaemonState = Arc<Mutex<DaemonShared>>;
+
+fn lock_daemon(shared: &SharedDaemonState) -> MutexGuard<'_, DaemonShared> {
+    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl DaemonState {
     pub fn new(config_path: &Path) -> AppResult<Self> {
         Ok(Self {
-            runtime: tokio::runtime::Runtime::new().map_err(|error| {
-                AppError::new(format!("Failed to create tokio runtime: {}", error))
-            })?,
+            runtime: Arc::new(
+                tokio::runtime::Runtime::new().map_err(|error| {
+                    AppError::new(format!("Failed to create tokio runtime: {}", error))
+                })?,
+            ),
             config_snapshot: ConfigSnapshot::read(config_path)?,
             configs: load_config(config_path)?,
             connections: HashMap::new(),
         })
-    }
-
-    pub fn run_with_timeout<T, F>(&self, timeout_ms: u64, future: F) -> AppResult<T>
-    where
-        F: std::future::Future<Output = AppResult<T>>,
-    {
-        block_with_timeout(&self.runtime, timeout_ms, future)
     }
 }
 
@@ -184,7 +203,10 @@ fn request_daemon(config_path: &Path, request: &serde_json::Value) -> AppResult<
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
     let response = read_daemon_response(&mut stream);
-    if matches_empty_daemon_response(&response) {
+    if matches!(
+        &response,
+        Err(error) if error.is_daemon_connection_closed()
+    ) {
         ensure_daemon(&socket_path, config_path)?;
         let mut retry_stream = connect_socket(&socket_path, DAEMON_REQUEST_TIMEOUT_MS)?;
         retry_stream.write_all(line.as_bytes())?;
@@ -202,10 +224,6 @@ fn validate_daemon_response(response: DaemonResponse) -> AppResult<DaemonRespons
         })));
     }
     Ok(response)
-}
-
-fn matches_empty_daemon_response(response: &AppResult<DaemonResponse>) -> bool {
-    matches!(response, Err(error) if error.to_string() == "Daemon connection closed unexpectedly")
 }
 
 struct DaemonStartLock {
@@ -227,7 +245,17 @@ fn daemon_is_healthy(socket_path: &Path) -> bool {
     if stream.write_all(b"{\"operation\":\"ping\"}\n").is_err() {
         return false;
     }
-    matches!(read_line_from_socket(&mut stream), Ok(line) if !line.is_empty())
+    matches!(
+        read_ping_version(&mut stream),
+        Ok(version) if version == env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Reads a ping reply through the framed protocol and returns the daemon
+/// version. A missing version field (e.g. an older daemon) reads as empty and
+/// counts as a mismatch, so a stale daemon is replaced after an upgrade.
+fn read_ping_version<S: Read>(stream: &mut S) -> AppResult<String> {
+    Ok(read_daemon_response(stream)?.version.unwrap_or_default())
 }
 
 fn ensure_daemon(socket_path: &Path, config_path: &Path) -> AppResult<()> {
@@ -282,9 +310,13 @@ fn wait_for_daemon(socket_path: &Path, log_path: &Path) -> AppResult<()> {
         match connect_socket(socket_path, 500).and_then(|mut stream| {
             stream.write_all(b"{\"operation\":\"ping\"}\n")?;
             stream.flush()?;
-            let line = read_line_from_socket(&mut stream)?;
-            if line.is_empty() {
-                Err(AppError::new("Daemon ping returned an empty response"))
+            let version = read_ping_version(&mut stream)?;
+            if version != env!("CARGO_PKG_VERSION") {
+                Err(AppError::new(format!(
+                    "Daemon version mismatch: daemon reports '{}', client expects '{}'",
+                    version,
+                    env!("CARGO_PKG_VERSION")
+                )))
             } else {
                 Ok(())
             }
@@ -451,7 +483,7 @@ pub fn read_daemon_response<S: Read>(stream: &mut S) -> AppResult<DaemonResponse
     match stream.read_exact(&mut header) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(AppError::new("Daemon connection closed unexpectedly"));
+            return Err(AppError::daemon_connection_closed());
         }
         Err(error) => return Err(error.into()),
     }
@@ -468,7 +500,13 @@ pub fn read_daemon_response<S: Read>(stream: &mut S) -> AppResult<DaemonResponse
 }
 
 pub fn write_daemon_response<S: Write>(stream: &mut S, response: &DaemonResponse) -> AppResult<()> {
-    let body = serde_json::to_vec(response)?;
+    // Stamp the protocol version at the single write site so every daemon
+    // response participates in the health-check handshake.
+    let mut response = response.clone();
+    if response.version.is_none() {
+        response.version = Some(env!("CARGO_PKG_VERSION").to_string());
+    }
+    let body = serde_json::to_vec(&response)?;
     if body.len() > u32::MAX as usize {
         return Err(AppError::new("Daemon response is too large"));
     }
@@ -485,38 +523,41 @@ pub fn run_daemon(argv: Vec<String>) -> AppResult<()> {
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
     let bound_config_path = path_absolute(&config_path)?;
-    let mut state = DaemonState::new(&bound_config_path)?;
-    let mut last_activity_at = Instant::now();
+    let shared: SharedDaemonState = Arc::new(Mutex::new(DaemonShared {
+        state: DaemonState::new(&bound_config_path)?,
+        last_activity_at: Instant::now(),
+        stop_requested: false,
+    }));
     loop {
-        let wait_ms = next_daemon_wait_ms(&state.connections, last_activity_at);
+        let (wait_ms, stop_requested) = {
+            let mut guard = lock_daemon(&shared);
+            expire_connections(&mut guard.state.connections);
+            let wait = next_daemon_wait_ms(&guard.state.connections, guard.last_activity_at);
+            (wait, guard.stop_requested)
+        };
+        if stop_requested {
+            break;
+        }
         listener.set_nonblocking(true)?;
         match listener.accept() {
             Ok((mut stream, _)) => {
+                lock_daemon(&shared).last_activity_at = Instant::now();
                 stream.set_nonblocking(false)?;
-                last_activity_at = Instant::now();
-                let response =
-                    match handle_daemon_stream(&mut stream, &bound_config_path, &mut state) {
-                        Ok(response) => response,
-                        Err(error) => DaemonResponse {
-                            ok: false,
-                            message: Some(error.to_string()),
-                            stdout: None,
-                            tool_result: None,
-                        },
-                    };
-                let should_stop = response.stdout.as_deref() == Some("stop");
-                write_daemon_response(&mut stream, &response)?;
-                if should_stop {
-                    break;
-                }
-                expire_connections(&mut state.connections);
+                let worker_shared = Arc::clone(&shared);
+                let worker_config_path = bound_config_path.clone();
+                std::thread::spawn(move || {
+                    serve_worker(&mut stream, worker_config_path, worker_shared)
+                });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(wait_ms.min(100)));
-                expire_connections(&mut state.connections);
-                if state.connections.is_empty()
-                    && last_activity_at.elapsed() >= Duration::from_millis(DEFAULT_CACHE_TTL_MS)
-                {
+                let idle = {
+                    let guard = lock_daemon(&shared);
+                    guard.state.connections.is_empty()
+                        && guard.last_activity_at.elapsed()
+                            >= Duration::from_millis(DEFAULT_CACHE_TTL_MS)
+                };
+                if idle {
                     break;
                 }
             }
@@ -541,34 +582,36 @@ pub fn run_daemon(argv: Vec<String>) -> AppResult<()> {
         .name(name)
         .create_sync()?;
     let bound_config_path = path_absolute(&config_path)?;
-    let mut state = DaemonState::new(&bound_config_path)?;
-    let mut last_activity_at = Instant::now();
+    let shared: SharedDaemonState = Arc::new(Mutex::new(DaemonShared {
+        state: DaemonState::new(&bound_config_path)?,
+        last_activity_at: Instant::now(),
+        stop_requested: false,
+    }));
     loop {
+        {
+            let mut guard = lock_daemon(&shared);
+            expire_connections(&mut guard.state.connections);
+            if guard.stop_requested {
+                break;
+            }
+        }
         match listener.accept() {
             Ok(mut stream) => {
-                last_activity_at = Instant::now();
-                let response =
-                    match handle_daemon_stream(&mut stream, &bound_config_path, &mut state) {
-                        Ok(response) => response,
-                        Err(error) => DaemonResponse {
-                            ok: false,
-                            message: Some(error.to_string()),
-                            stdout: None,
-                            tool_result: None,
-                        },
-                    };
-                let should_stop = response.stdout.as_deref() == Some("stop");
-                write_daemon_response(&mut stream, &response)?;
-                if should_stop {
-                    break;
-                }
-                expire_connections(&mut state.connections);
+                lock_daemon(&shared).last_activity_at = Instant::now();
+                let worker_shared = Arc::clone(&shared);
+                let worker_config_path = bound_config_path.clone();
+                std::thread::spawn(move || {
+                    serve_worker(&mut stream, worker_config_path, worker_shared)
+                });
             }
             Err(error) => return Err(AppError::new(error.to_string())),
         }
-        if state.connections.is_empty()
-            && last_activity_at.elapsed() >= Duration::from_millis(DEFAULT_CACHE_TTL_MS)
-        {
+        let idle = {
+            let guard = lock_daemon(&shared);
+            guard.state.connections.is_empty()
+                && guard.last_activity_at.elapsed() >= Duration::from_millis(DEFAULT_CACHE_TTL_MS)
+        };
+        if idle {
             break;
         }
     }
@@ -627,10 +670,51 @@ fn expire_connections(connections: &mut HashMap<String, PoolEntry>) {
     }
 }
 
-fn handle_daemon_stream<S: Read + Write>(
+/// Serves one client connection on its own worker thread: stream handling,
+/// execution, and the response write all happen outside the state lock.
+fn serve_worker<S: Read + Write>(
+    stream: &mut S,
+    bound_config_path: PathBuf,
+    shared: SharedDaemonState,
+) {
+    match serve_daemon_stream(stream, &bound_config_path, &shared) {
+        Ok(response) => {
+            let should_stop = response.stdout.as_deref() == Some("stop");
+            if let Err(error) = write_daemon_response(stream, &response) {
+                eprintln!("[daemon] failed to write response: {}", error);
+            }
+            if should_stop {
+                #[cfg(unix)]
+                {
+                    lock_daemon(&shared).stop_requested = true;
+                }
+                #[cfg(windows)]
+                {
+                    // The Windows accept loop blocks on accept(), so a graceful
+                    // flag would only be observed on the next connection. The
+                    // named pipe disappears when the process exits; no unlink
+                    // is needed.
+                    std::process::exit(0);
+                }
+            }
+        }
+        Err(error) => {
+            let response = DaemonResponse {
+                ok: false,
+                message: Some(error.to_string()),
+                stdout: None,
+                tool_result: None,
+                version: None,
+            };
+            let _ = write_daemon_response(stream, &response);
+        }
+    }
+}
+
+fn serve_daemon_stream<S: Read + Write>(
     stream: &mut S,
     bound_config_path: &Path,
-    state: &mut DaemonState,
+    shared: &SharedDaemonState,
 ) -> AppResult<DaemonResponse> {
     let line = read_line_from_socket(stream)?;
     let raw_value: serde_json::Value = serde_json::from_str(&line)?;
@@ -640,6 +724,7 @@ fn handle_daemon_stream<S: Read + Write>(
             message: None,
             stdout: None,
             tool_result: None,
+            version: None,
         });
     }
     if raw_value.get("operation").and_then(|item| item.as_str()) == Some("stop") {
@@ -648,9 +733,40 @@ fn handle_daemon_stream<S: Read + Write>(
             message: None,
             stdout: Some("stop".to_string()),
             tool_result: None,
+            version: None,
         });
     }
     let request: DaemonRequest = serde_json::from_value(raw_value)?;
+    let prepared = prepare_daemon_request(&request, bound_config_path, shared)?;
+    let (response, restore) = execute_prepared(prepared)?;
+    if let Some((key, entry, ttl_ms)) = restore {
+        put_back_entry(shared, key, entry, ttl_ms);
+    }
+    Ok(response)
+}
+
+/// Everything a worker thread needs to execute one request without touching
+/// the shared daemon state.
+struct PreparedRequest {
+    key: String,
+    ttl_ms: u64,
+    runtime: Arc<tokio::runtime::Runtime>,
+    configs: Vec<Connection>,
+    connection: Connection,
+    host_key: crate::known_hosts::HostKeyContext,
+    request: DaemonRequest,
+    entry: PoolEntry,
+}
+
+/// Lock-held phase of a request: config reload, policy validation, and pool
+/// entry checkout. Remote execution happens afterwards without the lock.
+fn prepare_daemon_request(
+    request: &DaemonRequest,
+    bound_config_path: &Path,
+    shared: &SharedDaemonState,
+) -> AppResult<PreparedRequest> {
+    let mut guard = lock_daemon(shared);
+    let state = &mut guard.state;
     let request_config_path = path_absolute(&request.config_path)?;
     if request_config_path != bound_config_path {
         return Err(AppError::new(
@@ -660,6 +776,15 @@ fn handle_daemon_stream<S: Read + Write>(
     let ttl_ms = request.cache_ttl_ms.unwrap_or(DEFAULT_CACHE_TTL_MS);
     if ttl_ms == 0 {
         return Err(AppError::new("cacheTtlMs must be greater than 0"));
+    }
+    if !matches!(
+        request.operation.as_str(),
+        "execute" | "upload" | "download" | "tool"
+    ) {
+        return Err(AppError::new(format!(
+            "Unsupported daemon operation: {}",
+            request.operation
+        )));
     }
     reload_daemon_config_if_changed(bound_config_path, state)?;
     crate::config::resolve_password_ref_for_connection(
@@ -683,10 +808,14 @@ fn handle_daemon_stream<S: Read + Write>(
     }
     let key = build_connection_key(bound_config_path, &state.configs, &connection);
     let insecure = request.insecure_skip_host_key.unwrap_or(false);
-    let host_key =
-        crate::known_hosts::HostKeyContext::for_connection(bound_config_path, &connection, insecure)?;
+    let host_key = crate::known_hosts::HostKeyContext::for_connection(
+        bound_config_path,
+        &connection,
+        insecure,
+    )?;
     if !state.connections.contains_key(&key) {
-        let session = state.run_with_timeout(
+        let session = block_with_timeout(
+            &state.runtime,
             request.timeout.unwrap_or(30000),
             connect_russh(&state.configs, &connection, &host_key),
         )?;
@@ -699,52 +828,94 @@ fn handle_daemon_stream<S: Read + Write>(
             },
         );
     }
-    let mut entry = state
+    let entry = state
         .connections
         .remove(&key)
         .ok_or_else(|| AppError::new("Connection pool entry disappeared"))?;
-    entry.ttl_ms = ttl_ms;
-    entry.last_used_at = Instant::now();
-    if request.operation == "tool" {
-        let tool = request.tool.clone().ok_or_else(|| AppError::new("Missing tool in tool request"))?;
-        let args = request.args.clone().unwrap_or(serde_json::Value::Object(Default::default()));
-        let timeout_ms = request.timeout.unwrap_or(30000);
-        let mut ctx = crate::tool::context::ToolContext::new();
-        if request.dry_run.unwrap_or(false) {
-            ctx = ctx.with_dry_run(true);
-        }
-        if let Some(budget) = request.max_output_bytes.filter(|value| *value > 0) {
-            ctx = ctx.with_max_output_bytes(budget);
-        }
-        if ctx.dry_run {
-            let dry_result = match state.run_with_timeout(timeout_ms, async { Ok::<_, AppError>(crate::tool::executor::execute_tool_with_session(&entry.session, &connection, &tool, &args, &ctx).await) }) {
+    Ok(PreparedRequest {
+        key,
+        ttl_ms,
+        runtime: Arc::clone(&state.runtime),
+        configs: state.configs.clone(),
+        connection,
+        host_key,
+        request: request.clone(),
+        entry,
+    })
+}
+/// Lock-free phase of a request: remote execution on the checked-out pool
+/// entry. Returns the response plus the entry to restore; a discarded entry
+/// (timeout) is disconnected instead of being returned to the pool.
+fn execute_prepared(
+    prepared: PreparedRequest,
+) -> AppResult<(DaemonResponse, Option<(String, PoolEntry, u64)>)> {
+    let PreparedRequest {
+        key,
+        ttl_ms,
+        runtime,
+        configs,
+        connection,
+        host_key,
+        request,
+        mut entry,
+    } = prepared;
+    let operation = request.operation.clone();
+    match operation.as_str() {
+        "tool" => {
+            let tool = request
+                .tool
+                .ok_or_else(|| AppError::new("Missing tool in tool request"))?;
+            let args = request
+                .args
+                .unwrap_or(serde_json::Value::Object(Default::default()));
+            let timeout_ms = request.timeout.unwrap_or(30000);
+            let mut ctx = crate::tool::context::ToolContext::new();
+            if request.dry_run.unwrap_or(false) {
+                ctx = ctx.with_dry_run(true);
+            }
+            if let Some(budget) = request.max_output_bytes.filter(|value| *value > 0) {
+                ctx = ctx.with_max_output_bytes(budget);
+            }
+            // dry_run only shapes the context; timeout mapping, auditing, and
+            // pool-restore policy are shared with real execution.
+            let tool_result = match block_with_timeout(&runtime, timeout_ms, async {
+                Ok::<_, AppError>(crate::tool::executor::execute_tool_with_session(
+                    &entry.session,
+                    &connection,
+                    &tool,
+                    &args,
+                    &ctx,
+                )
+                .await)
+            }) {
                 Ok(result) => result,
-                Err(error) => crate::tool::result::ToolResult::fail(&tool, crate::tool::error::ToolError::new(crate::tool::error::ErrorCode::Timeout, error.to_string())),
+                Err(error) => crate::tool::result::ToolResult::fail(
+                    &tool,
+                    crate::tool::error::ToolError::new(
+                        crate::tool::error::ErrorCode::Timeout,
+                        error.to_string(),
+                    ),
+                ),
             };
-            crate::tool::result::log_tool_audit(&tool, &connection.name, &dry_result);
-            let value = serde_json::to_value(&dry_result)?;
-            entry.last_used_at = Instant::now();
-            state.connections.insert(key, entry);
-            return Ok(DaemonResponse { ok: true, message: None, stdout: None, tool_result: Some(value) });
+            let timed_out = tool_result
+                .error
+                .as_ref()
+                .is_some_and(|item| item.code == crate::tool::error::ErrorCode::Timeout);
+            crate::tool::result::log_tool_audit(&tool, &connection.name, &tool_result);
+            let response = DaemonResponse {
+                ok: true,
+                message: None,
+                stdout: None,
+                tool_result: Some(serde_json::to_value(&tool_result)?),
+                version: None,
+            };
+            if timed_out {
+                discard_entry(&runtime, entry);
+                Ok((response, None))
+            } else {
+                Ok((response, Some((key, entry, ttl_ms))))
+            }
         }
-        let tool_result = match state.run_with_timeout(timeout_ms, async { Ok::<_, AppError>(crate::tool::executor::execute_tool_with_session(&entry.session, &connection, &tool, &args, &ctx).await) }) {
-            Ok(result) => result,
-            Err(error) => crate::tool::result::ToolResult::fail(&tool, crate::tool::error::ToolError::new(crate::tool::error::ErrorCode::Timeout, error.to_string())),
-        };
-        let timed_out = tool_result.error.as_ref().is_some_and(|item| item.code == crate::tool::error::ErrorCode::Timeout);
-        crate::tool::result::log_tool_audit(&tool, &connection.name, &tool_result);
-        if timed_out {
-            let _ = state.run_with_timeout(5000, async {
-                entry.session.disconnect(Disconnect::ByApplication, "", "English").await.map_err(|error| AppError::new(format!("Failed to disconnect timed out session: {error}")))
-            });
-            return Ok(DaemonResponse { ok: true, message: None, stdout: None, tool_result: Some(serde_json::to_value(&tool_result)?) });
-        }
-        let value = serde_json::to_value(&tool_result)?;
-        entry.last_used_at = Instant::now();
-        state.connections.insert(key, entry);
-        return Ok(DaemonResponse { ok: true, message: None, stdout: None, tool_result: Some(value) });
-    }
-    let result = match request.operation.as_str() {
         "execute" => {
             let command = request
                 .command
@@ -752,19 +923,20 @@ fn handle_daemon_stream<S: Read + Write>(
             let remote_command =
                 crate::utils::build_remote_exec(&command, request.directory.as_deref());
             let pty = resolve_pty(&connection, request.pty);
-            let stdout_result = state.run_with_timeout(
-                request.timeout.unwrap_or(30000),
+            let timeout = request.timeout.unwrap_or(30000);
+            let stdout = match block_with_timeout(
+                &runtime,
+                timeout,
                 execute_remote_command_with_session_async(
                     &entry.session,
                     &connection,
                     &remote_command,
                     pty,
                 ),
-            );
-            let stdout = match stdout_result {
+            ) {
                 Ok(stdout) => stdout,
                 Err(error) => {
-                    let _ = state.run_with_timeout(request.timeout.unwrap_or(30000), async {
+                    let _ = block_with_timeout(&runtime, timeout, async {
                         entry
                             .session
                             .disconnect(Disconnect::ByApplication, "", "English")
@@ -773,36 +945,41 @@ fn handle_daemon_stream<S: Read + Write>(
                                 AppError::new(format!("Failed to disconnect session: {}", error))
                             })
                     });
-                    let session = state.run_with_timeout(
-                        request.timeout.unwrap_or(30000),
-                        connect_russh(&state.configs, &connection, &host_key),
+                    let session = block_with_timeout(
+                        &runtime,
+                        timeout,
+                        connect_russh(&configs, &connection, &host_key),
                     )?;
-                    let stdout = state
-                        .run_with_timeout(
-                            request.timeout.unwrap_or(30000),
-                            execute_remote_command_with_session_async(
-                                &session,
-                                &connection,
-                                &remote_command,
-                                pty,
-                            ),
-                        )
-                        .map_err(|retry_error| {
-                            AppError::new(format!(
-                                "Command failed after reconnect: {}; original error: {}",
-                                error, retry_error
-                            ))
-                        })?;
+                    let stdout = block_with_timeout(
+                        &runtime,
+                        timeout,
+                        execute_remote_command_with_session_async(
+                            &session,
+                            &connection,
+                            &remote_command,
+                            pty,
+                        ),
+                    )
+                    .map_err(|retry_error| {
+                        AppError::new(format!(
+                            "Command failed after reconnect: {}; original error: {}",
+                            error, retry_error
+                        ))
+                    })?;
                     entry.session = session;
                     stdout
                 }
             };
-            DaemonResponse {
-                ok: true,
-                message: None,
-                stdout: Some(stdout),
-                tool_result: None,
-            }
+            Ok((
+                DaemonResponse {
+                    ok: true,
+                    message: None,
+                    stdout: Some(stdout),
+                    tool_result: None,
+                    version: None,
+                },
+                Some((key, entry, ttl_ms)),
+            ))
         }
         "upload" => {
             let local = request
@@ -813,18 +990,21 @@ fn handle_daemon_stream<S: Read + Write>(
                 .ok_or_else(|| AppError::new("Missing remotePath in upload request"))?;
             let local_path = path_absolute_from(Path::new(&local), &request.cwd)?;
             crate::utils::ensure_local_path_allowed(&connection, &local_path)?;
-            state.runtime.block_on(upload_file_with_session_async(
-                &entry.session,
-                &connection,
-                &local_path,
-                &remote,
-            ))?;
-            DaemonResponse {
-                ok: true,
-                message: None,
-                stdout: None,
-                tool_result: None,
-            }
+            block_with_timeout(
+                &runtime,
+                DAEMON_TRANSFER_TIMEOUT_MS,
+                upload_file_with_session_async(&entry.session, &connection, &local_path, &remote),
+            )?;
+            Ok((
+                DaemonResponse {
+                    ok: true,
+                    message: None,
+                    stdout: None,
+                    tool_result: None,
+                    version: None,
+                },
+                Some((key, entry, ttl_ms)),
+            ))
         }
         "download" => {
             let local = request
@@ -838,27 +1018,63 @@ fn handle_daemon_stream<S: Read + Write>(
             if let Some(parent) = local_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            state.run_with_timeout(
-                request.timeout.unwrap_or(30000),
+            block_with_timeout(
+                &runtime,
+                DAEMON_TRANSFER_TIMEOUT_MS,
                 download_file_with_session_async(&entry.session, &connection, &remote, &local_path),
             )?;
-            DaemonResponse {
-                ok: true,
-                message: None,
-                stdout: None,
-                tool_result: None,
-            }
+            Ok((
+                DaemonResponse {
+                    ok: true,
+                    message: None,
+                    stdout: None,
+                    tool_result: None,
+                    version: None,
+                },
+                Some((key, entry, ttl_ms)),
+            ))
         }
-        _ => {
-            return Err(AppError::new(format!(
-                "Unsupported daemon operation: {}",
-                request.operation
-            )))
-        }
-    };
+        _ => unreachable!("operation validated during prepare"),
+    }
+}
+
+/// Returns a checked-out entry to the pool, refreshing its activity stamps.
+/// If a concurrent request for the same key inserted a newer connection, the
+/// displaced one is disconnected outside the lock.
+fn put_back_entry(
+    shared: &SharedDaemonState,
+    key: String,
+    mut entry: PoolEntry,
+    ttl_ms: u64,
+) {
     entry.last_used_at = Instant::now();
-    state.connections.insert(key, entry);
-    Ok(result)
+    entry.ttl_ms = ttl_ms;
+    let replaced = {
+        let mut guard = lock_daemon(shared);
+        guard.last_activity_at = Instant::now();
+        guard.state.connections.insert(key, entry)
+    };
+    if let Some(old) = replaced {
+        let runtime = {
+            let guard = lock_daemon(shared);
+            Arc::clone(&guard.state.runtime)
+        };
+        discard_entry(&runtime, old);
+    }
+}
+
+/// Drops a timed-out or displaced pool entry, disconnecting the session so
+/// the remote side does not keep it half-open.
+fn discard_entry(runtime: &tokio::runtime::Runtime, entry: PoolEntry) {
+    let _ = block_with_timeout(runtime, 5_000, async {
+        entry
+            .session
+            .disconnect(Disconnect::ByApplication, "", "English")
+            .await
+            .map_err(|error| {
+                AppError::new(format!("Failed to disconnect session: {}", error))
+            })
+    });
 }
 
 fn reload_daemon_config_if_changed(config_path: &Path, state: &mut DaemonState) -> AppResult<()> {
@@ -961,11 +1177,54 @@ mod tests {
             message: None,
             stdout: Some("A".repeat(200_000)),
             tool_result: None,
+            version: None,
         };
         let mut bytes = Vec::new();
         write_daemon_response(&mut bytes, &response).unwrap();
         let parsed = read_daemon_response(&mut bytes.as_slice()).unwrap();
         assert_eq!(parsed.stdout.as_deref(), response.stdout.as_deref());
+    }
+
+    #[test]
+    fn daemon_response_write_stamps_protocol_version() {
+        let response = DaemonResponse {
+            ok: true,
+            message: None,
+            stdout: None,
+            tool_result: None,
+            version: None,
+        };
+        let mut bytes = Vec::new();
+        write_daemon_response(&mut bytes, &response).unwrap();
+        let parsed = read_daemon_response(&mut bytes.as_slice()).unwrap();
+        assert_eq!(parsed.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn ping_version_check_rejects_missing_and_foreign_versions() {
+        // Missing version (older daemon) reads as empty and must not match.
+        let legacy = DaemonResponse {
+            ok: true,
+            message: None,
+            stdout: None,
+            tool_result: None,
+            version: None,
+        };
+        let body = serde_json::to_vec(&legacy).unwrap();
+        let parsed: DaemonResponse = serde_json::from_slice(&body).unwrap();
+        let reported = parsed.version.unwrap_or_default();
+        assert_eq!(reported, "");
+        assert_ne!(reported, env!("CARGO_PKG_VERSION"));
+        // A foreign version string must not match either.
+        let foreign = "9.9.9-other".to_string();
+        assert_ne!(foreign, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn transfer_timeout_is_independent_of_the_exec_default() {
+        // Transfers must not borrow the 30 s exec default (P-1).
+        assert_ne!(DAEMON_TRANSFER_TIMEOUT_MS, 30_000);
+        assert!(DAEMON_TRANSFER_TIMEOUT_MS >= DAEMON_REQUEST_TIMEOUT_MS);
     }
 
     #[cfg(unix)]

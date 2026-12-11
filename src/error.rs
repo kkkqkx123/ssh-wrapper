@@ -7,6 +7,7 @@ pub const CODE_GENERIC: &str = "error";
 pub const CODE_SYNC_LOCK_HELD: &str = "sync-lock-held";
 pub const CODE_SYNC_LEASE_HELD: &str = "sync-lease-held";
 pub const CODE_SYNC_BASELINE_CHANGED: &str = "sync-baseline-changed";
+pub const CODE_DAEMON_CONNECTION_CLOSED: &str = "daemon-connection-closed";
 
 #[derive(Debug, Clone)]
 pub struct AppError {
@@ -42,6 +43,19 @@ impl AppError {
 
     pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::coded(code, message).with_exit_code(EXIT_CONFLICT)
+    }
+
+    /// Single source of the daemon EOF condition. Retry logic keys on this
+    /// code; never match on the message text.
+    pub fn daemon_connection_closed() -> Self {
+        Self::coded(
+            CODE_DAEMON_CONNECTION_CLOSED,
+            "Daemon connection closed unexpectedly",
+        )
+    }
+
+    pub fn is_daemon_connection_closed(&self) -> bool {
+        self.code == CODE_DAEMON_CONNECTION_CLOSED
     }
 
     pub fn with_exit_code(mut self, exit_code: i32) -> Self {
@@ -129,6 +143,15 @@ mod tests {
         assert_eq!(value["error"], CODE_SYNC_LOCK_HELD);
         assert_eq!(value["profile"], "mtl");
         assert_eq!(value["message"], "held");
+    }
+
+    #[test]
+    fn daemon_connection_closed_error_is_code_keyed() {
+        let error = AppError::daemon_connection_closed();
+        assert!(error.is_daemon_connection_closed());
+        assert_eq!(error.to_json()["error"], CODE_DAEMON_CONNECTION_CLOSED);
+        assert_eq!(error.to_string(), "Daemon connection closed unexpectedly");
+        assert!(!AppError::new("other").is_daemon_connection_closed());
     }
 
     #[test]

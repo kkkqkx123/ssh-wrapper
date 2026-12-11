@@ -52,6 +52,8 @@ authoritative for it. Do not restate command surfaces in this file.
   match and the blacklist must not. They never apply to interactive sessions.
 - The MCP server binds loopback only and requires a loopback `Host` header.
   Profile capability is derived from each tool's risk level.
+- MCP tool calls go through the daemon connection pool first and only fall
+  back to a dedicated connection when the daemon is unavailable.
 - MCP tool schemas are generated from the tool table at runtime, including the
   injected connection argument. Do not hand-write them.
 - Secrets encrypt with a key stored beside them in the config directory, so the
@@ -70,9 +72,16 @@ authoritative for it. Do not restate command surfaces in this file.
   Interactive shell, port forwarding, and sync always open a dedicated
   connection — they are TTY-bound or long-running and must not inherit pool
   timeouts. Do not route them through the pool.
-- Daemon retry is keyed on the exact error text produced by
-  `read_daemon_response` on EOF; the two occurrences in `daemon.rs` must stay
-  identical.
+- Daemon retry keys on the structured `daemon-connection-closed` error code
+  produced by `read_daemon_response` (`AppError::is_daemon_connection_closed`);
+  never match on the message text.
+- Ping health checks read the framed response and require a matching daemon
+  version; a stale daemon is replaced instead of reused.
+- The daemon serves each client connection on its own thread; the state lock
+  guards pool mutation, config reload, and entry checkout only, and never
+  spans remote execution.
+- Pooled transfers run under `DAEMON_TRANSFER_TIMEOUT_MS`; they must not
+  borrow the exec default timeout.
 - Unix and Windows daemons are separate implementations; `interprocess` is a
   windows-only dependency and must not be imported unconditionally.
 - Connections set a keepalive interval and no inactivity timeout. Do not

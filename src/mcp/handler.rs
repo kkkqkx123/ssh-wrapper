@@ -25,6 +25,15 @@ fn tool_success(value: serde_json::Value) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(value.to_string())])
 }
 
+fn render_tool_result(result: crate::tool::result::ToolResult) -> CallToolResult {
+    let payload = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
+    if result.success {
+        tool_success(payload)
+    } else {
+        CallToolResult::error(vec![ContentBlock::text(payload.to_string())])
+    }
+}
+
 fn mcp_input_schema(
     definition: &ToolDefinition,
 ) -> Arc<rmcp::model::JsonObject> {
@@ -127,6 +136,64 @@ impl McpServerHandler {
     }
 
     async fn run_remote_tool(
+        &self,
+        tool: &str,
+        connection_name: &str,
+        args: serde_json::Value,
+        timeout_ms: u64,
+    ) -> CallToolResult {
+        // Preferred path: the pooled daemon owns the SSH connection, so
+        // frequent agent calls skip the per-call handshake cost.
+        match self.run_via_daemon(tool, connection_name, args.clone(), timeout_ms).await {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!(
+                    "[mcp] daemon unavailable ({error}), falling back to direct connection"
+                );
+                self.run_remote_tool_direct(tool, connection_name, args, timeout_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Executes one tool through the daemon connection pool. Blocking IPC is
+    /// isolated on a blocking thread so the async runtime workers stay free.
+    async fn run_via_daemon(
+        &self,
+        tool: &str,
+        connection_name: &str,
+        args: serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<CallToolResult, String> {
+        let config_path = self.config_path.clone();
+        let tool = tool.to_string();
+        let connection_name = connection_name.to_string();
+        let value = tokio::task::spawn_blocking(move || {
+            crate::config::prepare_connection_config(&config_path, &connection_name)?;
+            crate::daemon::request_daemon_tool(
+                &config_path,
+                &connection_name,
+                &tool,
+                &args,
+                timeout_ms,
+                None,
+                false,
+                false,
+                None,
+            )
+        })
+        .await
+        .map_err(|error| format!("daemon task failed: {error}"))?
+        .map_err(|error| error.to_string())?;
+        let result: crate::tool::result::ToolResult = serde_json::from_value(value)
+            .map_err(|error| format!("invalid daemon tool result: {error}"))?;
+        Ok(render_tool_result(result))
+    }
+
+    /// Fallback: dedicated connection, no daemon. Kept for environments where
+    /// the daemon cannot run; error codes here stay finer-grained
+    /// (connect_failed / not_found / host_key_mismatch).
+    async fn run_remote_tool_direct(
         &self,
         tool: &str,
         connection_name: &str,
