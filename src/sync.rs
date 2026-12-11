@@ -72,7 +72,7 @@ Options:
   -v, --version          Show version
 
 Profiles live in sync.json and reference a connection by name; credentials are
-never stored in sync.json. See docs/plan/project-sync-plan.md for the schema.
+never stored in sync.json. See the shipped example.sync.json for the schema.
 
 Concurrency:
   Mutating modes take a per-profile local lock and a remote lease at remoteRoot.
@@ -139,15 +139,6 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
         keep_prev: false,
         break_lock: false,
     };
-    let argv: Vec<String> = argv
-        .into_iter()
-        .flat_map(|arg| match arg.find('=') {
-            Some(eq) if arg.starts_with("--") && eq > 2 => {
-                vec![arg[..eq].to_string(), arg[eq + 1..].to_string()]
-            }
-            _ => vec![arg],
-        })
-        .collect();
     let mut positionals: Vec<String> = Vec::new();
     let mut iter = argv.into_iter();
     while let Some(arg) = iter.next() {
@@ -414,7 +405,7 @@ impl SyncProfile {
 pub fn load_sync_config(path: &Path) -> AppResult<SyncConfigFile> {
     let raw = fs::read_to_string(path).map_err(|error| {
         AppError::new(format!(
-            "Failed to read sync config {}: {}. Create it (see docs/plan/project-sync-plan.md).",
+            "Failed to read sync config {}: {}. Create it first (see the shipped example.sync.json).",
             path.display(),
             error
         ))
@@ -1966,21 +1957,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_sync_accepts_eq_form_options() {
-        let cli = parse_sync_args(vec![
-            "incremental".into(),
-            "--since=origin/main".into(),
-            "--if-changed".into(),
-            "mtl".into(),
-        ])
-        .unwrap();
-        assert_eq!(cli.mode, "incremental");
-        assert_eq!(cli.since.as_deref(), Some("origin/main"));
-        assert!(cli.if_changed);
-        let error = parse_sync_args(vec!["bundle".into(), "--ref".into()])
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("--ref=VALUE"));
+    fn parse_sync_rejects_option_without_value() {
+        let error = parse_sync_args(vec!["bundle".into(), "--ref".into()]).unwrap_err();
+        assert!(error.to_string().contains("--ref is missing a value"));
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub struct DaemonRequest {
     pub local_path: Option<String>,
     pub remote_path: Option<String>,
     pub cache_ttl_ms: Option<u64>,
+    pub insecure_skip_host_key: Option<bool>,
     pub pty: Option<bool>,
     pub tool: Option<String>,
     pub args: Option<serde_json::Value>,
@@ -122,6 +123,7 @@ pub fn request_daemon_execute(parsed: &ExecuteArgs, command: &str) -> AppResult<
         "directory": parsed.directory,
         "timeout": parsed.timeout_ms,
         "cacheTtlMs": cache_ttl(&parsed.global),
+        "insecureSkipHostKey": parsed.global.insecure_skip_host_key,
         "pty": parsed.pty,
     });
     let response = request_daemon(&config_path, &request)?;
@@ -138,6 +140,7 @@ pub fn request_daemon_transfer(parsed: &TransferArgs, operation: &str) -> AppRes
         "localPath": parsed.local_path,
         "remotePath": parsed.remote_path,
         "cacheTtlMs": cache_ttl(&parsed.global),
+        "insecureSkipHostKey": parsed.global.insecure_skip_host_key,
     });
     request_daemon(&config_path, &request)?;
     Ok(())
@@ -151,6 +154,7 @@ pub fn request_daemon_tool(
     args: &serde_json::Value,
     timeout_ms: u64,
     cache_ttl_ms: Option<u64>,
+    insecure_skip_host_key: bool,
     dry_run: bool,
     max_output_bytes: Option<usize>,
 ) -> AppResult<serde_json::Value> {
@@ -164,6 +168,7 @@ pub fn request_daemon_tool(
         "args": args,
         "timeout": timeout_ms,
         "cacheTtlMs": cache_ttl_ms,
+        "insecureSkipHostKey": insecure_skip_host_key,
         "dryRun": dry_run,
         "maxOutputBytes": max_output_bytes,
     });
@@ -677,8 +682,9 @@ fn handle_daemon_stream<S: Read + Write>(
         crate::config::validate_command(&connection, command)?;
     }
     let key = build_connection_key(bound_config_path, &state.configs, &connection);
+    let insecure = request.insecure_skip_host_key.unwrap_or(false);
     let host_key =
-        crate::known_hosts::HostKeyContext::for_connection(bound_config_path, &connection, false)?;
+        crate::known_hosts::HostKeyContext::for_connection(bound_config_path, &connection, insecure)?;
     if !state.connections.contains_key(&key) {
         let session = state.run_with_timeout(
             request.timeout.unwrap_or(30000),

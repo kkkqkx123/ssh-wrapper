@@ -4,9 +4,73 @@ use crate::utils::normalize_positive_u64;
 use std::env;
 use std::path::PathBuf;
 
+/// Split `--name=value` into `--name` and `value` before parsing.
+///
+/// Only long options are split, and the value may itself contain `=`. Short
+/// options such as `-x=y` are left untouched.
+pub fn expand_equals(argv: Vec<String>) -> Vec<String> {
+    argv.into_iter()
+        .flat_map(|arg| {
+            if arg.starts_with("--") {
+                if let Some(eq) = arg.find('=') {
+                    if eq > 2 {
+                        return vec![arg[..eq].to_string(), arg[eq + 1..].to_string()];
+                    }
+                }
+            }
+            vec![arg]
+        })
+        .collect()
+}
+
+/// Extract `--help/-h/--version/-v` from anywhere in the remaining arguments.
+///
+/// `parse_global_args` only sees flags before the first positional value, so
+/// subcommands call this helper to keep help reachable after positionals.
+pub fn take_help_version(args: &mut Vec<String>) -> (bool, bool) {
+    let mut help = false;
+    let mut version = false;
+    let mut kept = Vec::with_capacity(args.len());
+    for item in args.drain(..) {
+        match item.as_str() {
+            "--help" | "-h" => help = true,
+            "--version" | "-v" => version = true,
+            _ => kept.push(item),
+        }
+    }
+    *args = kept;
+    (help, version)
+}
+
+/// Collect positional values and reject unknown options.
+///
+/// A single `-` is kept (stdin-style path); any other `-`/`--` prefix is an
+/// unsupported option so a typo is not silently treated as a connection name.
+pub fn take_positionals(args: &mut Vec<String>) -> AppResult<Vec<String>> {
+    let values: Vec<String> = args.drain(..).collect();
+    if let Some(unknown) = values
+        .iter()
+        .find(|item| item.starts_with('-') && item.as_str() != "-")
+    {
+        return Err(AppError::new(format!("Unsupported option: {}", unknown)));
+    }
+    Ok(values)
+}
+
+fn set_option_once<T>(slot: &mut Option<T>, value: T, name: &str) -> AppResult<()> {
+    if slot.is_some() {
+        return Err(AppError::new(format!(
+            "{} was provided more than once",
+            name
+        )));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 pub fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
     let mut args = argv.into_iter().peekable();
-    let mut config_path = default_config_path();
+    let mut config_path: Option<PathBuf> = None;
     let mut help = false;
     let mut version = false;
     let mut no_cache = false;
@@ -32,13 +96,13 @@ pub fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
                     &value,
                     "cache-ttl must be a positive integer milliseconds value",
                 )?;
-                cache_ttl_ms = Some(ttl);
+                set_option_once(&mut cache_ttl_ms, ttl, "--cache-ttl")?;
             }
             "--config" => {
                 let value = args
                     .next()
                     .ok_or_else(|| AppError::new("--config is missing a value"))?;
-                config_path = PathBuf::from(value);
+                set_option_once(&mut config_path, PathBuf::from(value), "--config")?;
             }
             _ => {
                 remaining.push(current);
@@ -47,8 +111,13 @@ pub fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
             }
         }
     }
+    if no_cache && cache_ttl_ms.is_some() {
+        return Err(AppError::new(
+            "--cache-ttl has no effect with --no-cache; keep only one",
+        ));
+    }
     Ok(GlobalArgs {
-        config_path,
+        config_path: config_path.unwrap_or_else(default_config_path),
         help,
         version,
         no_cache,
@@ -110,51 +179,6 @@ pub fn take_all_options(args: &mut Vec<String>, names: &[&str]) -> AppResult<Vec
         values.push(value);
     }
     Ok(values)
-}
-
-pub fn take_positional(args: &mut Vec<String>, field_name: &str) -> AppResult<Option<String>> {
-    if args.is_empty() {
-        return Ok(None);
-    }
-    let value = args.remove(0);
-    if value.starts_with("--") {
-        return Err(AppError::new(format!(
-            "unexpected positional argument for {}: {}",
-            field_name, value
-        )));
-    }
-    Ok(Some(value))
-}
-
-pub fn ensure_no_mixed(
-    named: &Option<String>,
-    positional: &Option<String>,
-    field_name: &str,
-) -> AppResult<()> {
-    if named.is_some() && positional.is_some() {
-        return Err(AppError::new(format!(
-            "{} was provided both as an option and as a positional argument; keep only one",
-            field_name
-        )));
-    }
-    Ok(())
-}
-
-pub fn ensure_no_unknown_options(args: &[String]) -> AppResult<()> {
-    if let Some(unknown) = args.iter().find(|item| item.starts_with("--")) {
-        return Err(AppError::new(format!("Unsupported option: {}", unknown)));
-    }
-    Ok(())
-}
-
-pub fn ensure_no_extra_positionals(args: &[String]) -> AppResult<()> {
-    if !args.is_empty() {
-        return Err(AppError::new(format!(
-            "Unexpected extra positional arguments: {}",
-            args.join(" ")
-        )));
-    }
-    Ok(())
 }
 
 /// Reject global options that have no effect for a given command.
@@ -244,7 +268,11 @@ pub fn parse_init_config_args(argv: Vec<String>) -> AppResult<InitConfigArgs> {
 }
 
 pub fn parse_execute_args(argv: Vec<String>) -> AppResult<ExecuteArgs> {
-    let global = parse_global_args(argv)?;
+    let mut global = parse_global_args(argv)?;
+    let mut args = global.args.clone();
+    let (help, version) = take_help_version(&mut args);
+    global.help |= help;
+    global.version |= version;
     if global.help || global.version {
         return Ok(ExecuteArgs {
             global,
@@ -256,32 +284,40 @@ pub fn parse_execute_args(argv: Vec<String>) -> AppResult<ExecuteArgs> {
             pty: None,
         });
     }
-    let mut args = global.args.clone();
     let connection_option = take_option(&mut args, &["--connection", "-c"])?;
     let command_option = take_option(&mut args, &["--command"])?;
     let command_file = take_option(&mut args, &["--command-file"])?;
     let directory = take_option(&mut args, &["--directory", "-d"])?;
     let timeout_value = take_option(&mut args, &["--timeout", "-t"])?;
     let pty = take_bool_flag_pair(&mut args, "--pty", "--no-pty")?;
-    let connection_positional = take_positional(&mut args, "connectionName")?;
-    let command_positional = take_positional(&mut args, "command")?;
-    ensure_no_mixed(&connection_option, &connection_positional, "connectionName")?;
-    ensure_no_mixed(&command_option, &command_positional, "command")?;
-    ensure_no_mixed(&command_file, &command_positional, "command")?;
+    let positionals = take_positionals(&mut args)?;
     if command_option.is_some() && command_file.is_some() {
         return Err(AppError::new(
             "--command and --command-file are mutually exclusive; keep only one",
         ));
     }
-    ensure_no_unknown_options(&args)?;
-    ensure_no_extra_positionals(&args)?;
-    let connection_name = connection_option.or(connection_positional).ok_or_else(|| {
-        AppError::new(
-            "connectionName is required (pass it as a positional argument or with --connection); \
-             see --help for details",
-        )
-    })?;
-    let command = command_option.or(command_positional).unwrap_or_default();
+    let mut remaining = positionals.into_iter();
+    let connection_name = connection_option
+        .or_else(|| remaining.next())
+        .ok_or_else(|| {
+            AppError::new(
+                "connectionName is required (pass it as a positional argument or with --connection); \
+                 see --help for details",
+            )
+        })?;
+    let command = if command_option.is_some() || command_file.is_some() {
+        String::new()
+    } else {
+        remaining.next().unwrap_or_default()
+    };
+    let extra: Vec<String> = remaining.collect();
+    if !extra.is_empty() {
+        return Err(AppError::new(format!(
+            "Unexpected extra positional arguments: {}",
+            extra.join(" ")
+        )));
+    }
+    let command = command_option.unwrap_or(command);
     if command.is_empty() && command_file.is_none() {
         return Err(AppError::new(
             "command is required (pass it as a positional argument or with --command/--command-file). Run --help for details",
@@ -347,19 +383,12 @@ pub fn take_bool_flag_pair(
     Ok(None)
 }
 
-pub fn resolve_value(
-    args: &mut Vec<String>,
-    names: &[&str],
-    field_name: &str,
-) -> AppResult<Option<String>> {
-    match take_option(args, names)? {
-        Some(value) => Ok(Some(value)),
-        None => take_positional(args, field_name),
-    }
-}
-
 pub fn parse_transfer_args(argv: Vec<String>, mode: &str) -> AppResult<TransferArgs> {
-    let global = parse_global_args(argv)?;
+    let mut global = parse_global_args(argv)?;
+    let mut args = global.args.clone();
+    let (help, version) = take_help_version(&mut args);
+    global.help |= help;
+    global.version |= version;
     if global.help || global.version {
         return Ok(TransferArgs {
             global,
@@ -368,26 +397,36 @@ pub fn parse_transfer_args(argv: Vec<String>, mode: &str) -> AppResult<TransferA
             remote_path: String::new(),
         });
     }
-    let mut args = global.args.clone();
-    let connection_name = resolve_value(&mut args, &["--connection", "-c"], "connectionName")?;
+    let connection_option = take_option(&mut args, &["--connection", "-c"])?;
+    let local_option = take_option(&mut args, &["--local", "-l"])?;
+    let remote_option = take_option(&mut args, &["--remote", "-r"])?;
+    let positionals = take_positionals(&mut args)?;
+    let mut remaining = positionals.into_iter();
+    let connection_name = connection_option
+        .or_else(|| remaining.next())
+        .ok_or_else(|| {
+            AppError::new(
+                "connectionName is required (pass it as a positional argument or with --connection); \
+                 see --help for details",
+            )
+        })?;
     let (local_path, remote_path) = if mode == "upload" {
         (
-            resolve_value(&mut args, &["--local", "-l"], "localPath")?,
-            resolve_value(&mut args, &["--remote", "-r"], "remotePath")?,
+            local_option.or_else(|| remaining.next()),
+            remote_option.or_else(|| remaining.next()),
         )
     } else {
-        let remote = resolve_value(&mut args, &["--remote", "-r"], "remotePath")?;
-        let local = resolve_value(&mut args, &["--local", "-l"], "localPath")?;
+        let remote = remote_option.or_else(|| remaining.next());
+        let local = local_option.or_else(|| remaining.next());
         (local, remote)
     };
-    ensure_no_unknown_options(&args)?;
-    ensure_no_extra_positionals(&args)?;
-    let Some(connection_name) = connection_name else {
-        return Err(AppError::new(
-            "connectionName is required (pass it as a positional argument or with --connection); \
-             see --help for details",
-        ));
-    };
+    let extra: Vec<String> = remaining.collect();
+    if !extra.is_empty() {
+        return Err(AppError::new(format!(
+            "Unexpected extra positional arguments: {}",
+            extra.join(" ")
+        )));
+    }
     let Some(local_path) = local_path else {
         return Err(AppError::new(
             "localPath is required (pass it as a positional argument or with --local). Run --help for details",
@@ -444,7 +483,7 @@ pub struct ToolCli {
 }
 
 pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
-    let mut config_path = default_config_path();
+    let mut config_path: Option<PathBuf> = None;
     let mut help = false;
     let mut version = false;
     let mut no_cache = false;
@@ -467,16 +506,16 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
             "--insecure-skip-host-key" => insecure_skip_host_key = true,
             "--dry-run" => dry_run = true,
             "--config" => {
-                config_path = PathBuf::from(
-                    iter.next()
-                        .ok_or_else(|| AppError::new("--config is missing a value"))?,
-                );
+                let value = iter
+                    .next()
+                    .ok_or_else(|| AppError::new("--config is missing a value"))?;
+                set_option_once(&mut config_path, PathBuf::from(value), "--config")?;
             }
             "--conn" | "--connection" | "-c" => {
-                connection_name = Some(
-                    iter.next()
-                        .ok_or_else(|| AppError::new("--conn is missing a value"))?,
-                );
+                let value = iter
+                    .next()
+                    .ok_or_else(|| AppError::new("--conn is missing a value"))?;
+                set_option_once(&mut connection_name, value, "--conn")?;
             }
             "--args-stdin" => {
                 args_stdin = true;
@@ -485,10 +524,11 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
                 let value = iter
                     .next()
                     .ok_or_else(|| AppError::new("--timeout is missing a value"))?;
-                timeout_ms = Some(normalize_positive_u64(
+                let parsed = normalize_positive_u64(
                     &value,
                     "timeout must be a positive integer value in milliseconds",
-                )?);
+                )?;
+                set_option_once(&mut timeout_ms, parsed, "--timeout")?;
             }
             "--max-output-bytes" => {
                 let value = iter
@@ -498,7 +538,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
                     &value,
                     "max-output-bytes must be a positive integer byte count",
                 )?;
-                max_output_bytes = Some(parsed as usize);
+                set_option_once(&mut max_output_bytes, parsed as usize, "--max-output-bytes")?;
             }
             other if other.starts_with("--") => {
                 return Err(AppError::new(format!("Unsupported option: {other}")));
@@ -508,7 +548,7 @@ pub fn parse_tool_args(argv: Vec<String>) -> AppResult<ToolCli> {
     }
 
     let global = GlobalArgs {
-        config_path,
+        config_path: config_path.unwrap_or_else(default_config_path),
         help,
         version,
         no_cache,
@@ -654,6 +694,23 @@ pub fn parse_mcp_serve_args(argv: Vec<String>) -> AppResult<McpServeCli> {
                     "Unexpected extra positional arguments: {other}"
                 )));
             }
+        }
+    }
+    if !help && !version {
+        if !matches!(
+            transport.as_str(),
+            "stdio" | "http" | "streamable-http" | "streamable_http"
+        ) {
+            return Err(AppError::new(format!(
+                "Invalid --transport: {}; expected stdio, http, streamable-http or streamable_http",
+                transport
+            )));
+        }
+        if !matches!(profile.as_str(), "readonly" | "full") {
+            return Err(AppError::new(format!(
+                "Invalid --profile: {}; expected readonly or full",
+                profile
+            )));
         }
     }
     Ok(McpServeCli {
@@ -907,6 +964,146 @@ mod tests {
     #[test]
     fn parse_tool_rejects_unknown_action() {
         assert!(parse_tool_args(vec!["bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn parse_exec_allows_named_connection_with_positional_command() {
+        let parsed = parse_execute_args(vec![
+            "--connection".into(),
+            "server".into(),
+            "uptime".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.connection_name, "server");
+        assert_eq!(parsed.command, "uptime");
+    }
+
+    #[test]
+    fn parse_exec_rejects_unknown_short_option() {
+        let error =
+            parse_execute_args(vec!["-z".into(), "server".into(), "cmd".into()]).unwrap_err();
+        assert!(error.to_string().contains("Unsupported option: -z"));
+    }
+
+    #[test]
+    fn parse_exec_accepts_help_after_positionals() {
+        let parsed = parse_execute_args(vec!["server".into(), "--help".into()]).unwrap();
+        assert!(parsed.global.help);
+    }
+
+    #[test]
+    fn parse_exec_rejects_extra_positional() {
+        let error = parse_execute_args(vec![
+            "--connection".into(),
+            "server".into(),
+            "pwd".into(),
+            "extra".into(),
+        ])
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Unexpected extra positional arguments: extra"));
+    }
+
+    #[test]
+    fn parse_upload_fills_positional_after_named_remote() {
+        let parsed = parse_transfer_args(
+            vec![
+                "--connection".into(),
+                "box".into(),
+                "--remote".into(),
+                "/b".into(),
+                "./a".into(),
+            ],
+            "upload",
+        )
+        .unwrap();
+        assert_eq!(parsed.connection_name, "box");
+        assert_eq!(parsed.local_path, "./a");
+        assert_eq!(parsed.remote_path, "/b");
+    }
+
+    #[test]
+    fn parse_download_fills_positional_after_named_local() {
+        let parsed = parse_transfer_args(
+            vec![
+                "--connection".into(),
+                "box".into(),
+                "--local".into(),
+                "./a".into(),
+                "/b".into(),
+            ],
+            "download",
+        )
+        .unwrap();
+        assert_eq!(parsed.remote_path, "/b");
+        assert_eq!(parsed.local_path, "./a");
+    }
+
+    #[test]
+    fn expand_equals_splits_long_option_values() {
+        assert_eq!(
+            expand_equals(vec!["--since=a=b".into(), "x".into()]),
+            vec!["--since".to_string(), "a=b".to_string(), "x".to_string()]
+        );
+        assert_eq!(
+            expand_equals(vec!["-x=y".into()]),
+            vec!["-x=y".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_global_rejects_duplicate_config() {
+        let error = parse_global_args(vec![
+            "--config".into(),
+            "a.json".into(),
+            "--config".into(),
+            "b.json".into(),
+        ])
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("--config was provided more than once"));
+    }
+
+    #[test]
+    fn parse_global_rejects_no_cache_with_cache_ttl() {
+        let error = parse_global_args(vec![
+            "--no-cache".into(),
+            "--cache-ttl".into(),
+            "1000".into(),
+        ])
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("--cache-ttl has no effect with --no-cache"));
+    }
+
+    #[test]
+    fn parse_tool_rejects_duplicate_connection() {
+        let error = parse_tool_args(vec![
+            "run".into(),
+            "exec".into(),
+            "--conn".into(),
+            "a".into(),
+            "--conn".into(),
+            "b".into(),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("--conn was provided more than once"));
+    }
+
+    #[test]
+    fn parse_mcp_serve_rejects_unknown_transport() {
+        let error =
+            parse_mcp_serve_args(vec!["--transport".into(), "httpx".into()]).unwrap_err();
+        assert!(error.to_string().contains("Invalid --transport: httpx"));
+    }
+
+    #[test]
+    fn parse_mcp_serve_rejects_unknown_profile() {
+        let error = parse_mcp_serve_args(vec!["--profile".into(), "bogus".into()]).unwrap_err();
+        assert!(error.to_string().contains("Invalid --profile: bogus"));
     }
 
     fn empty_global_args() -> GlobalArgs {

@@ -60,9 +60,11 @@ Global options:
 
 Notes:
   - Host keys are verified against <config dir>/known_hosts.json (trust on first use).
-  - --json is supported only by `tool` and `sync`; other commands use text output.
+  - `list` always prints JSON; --json is accepted only by `tool` and `sync`.
   - For list/exec/upload/download/shell/forward/stop-daemon, global options must
     appear before positional arguments. tool, sync and mcp-serve accept them anywhere.
+  - `--name=value` is accepted by every command; a field may be positional or
+    named, but not both.
 
 Exit codes:
   0 success   1 generic error   4 sync concurrency conflict (lock/lease/baseline)
@@ -143,6 +145,8 @@ Global options:
 
 Notes:
   - The command is validated against commandWhitelist/commandBlacklist if configured.
+  - connectionName and command may each be positional or named, but not both.
+    --help/--version are accepted anywhere.
   - A non-zero remote exit code fails with stdout/stderr and the exit code in the message.
   - With the daemon enabled (default), connections are pooled per config and TTL.
   - The connection config may set \"pty\": true to always request a PTY.
@@ -277,7 +281,8 @@ Arguments:
 
 Options:
   -c, --connection <name>  Connection name
-  -L, --local <spec>       Forward spec; may be repeated.
+  -L <spec>                Forward spec; may be repeated.
+                           `--local` is a compatibility alias of -L.
                            Two-part form \"localPort:targetPort\" targets localhost.
                            Three-part form \"localPort:targetHost:targetPort\" targets
                            an arbitrary host reachable from the remote host.
@@ -321,6 +326,13 @@ Options:
   --dry-run                Validate tool + arguments without executing
   -t, --timeout <ms>       Overall timeout in milliseconds (default 30000)
   --max-output-bytes <n>   Retained output budget in bytes (default 1048576)
+  --config <path>          Config file path
+  --insecure-skip-host-key Skip host key verification (INSECURE, debugging only)
+  -h, --help               Show help
+  -v, --version            Show version
+
+Aliases:
+  --conn is accepted as an alias of --connection; -c is the short form.
 
 Tools (see `tool list --json` for full schemas):
   exec        Run a shell command (execute)
@@ -370,15 +382,21 @@ Options:
                            full exposes all tools subject to --allow-tools
   --allow-tools <list>     Comma-separated tool allow-list intersected with
                            the profile (default: profile set)
+  --config <path>          Config file path (default: ~/.agent-ssh-cli/config.json)
+  -h, --help               Show help
+  -v, --version            Show version
 
 Notes:
   - The MCP surface derives from the same tool table as `tool list/run`.
   - HTTP binds loopback only and requires a loopback Host header.
+  - Unknown --transport/--profile values are rejected instead of silently
+    falling back; --host/--port are ignored in stdio mode (with a warning).
   - Protocol frames own stdout in stdio mode; logs go to stderr.
 ";
 
 fn main() {
-    if let Err(error) = run(env::args().skip(1).collect()) {
+    let argv = args::expand_equals(env::args().skip(1).collect());
+    if let Err(error) = run(argv) {
         if !error.is_suppressed() {
             eprintln!("{}", error);
         }
@@ -572,6 +590,13 @@ fn run_mcp_serve(argv: Vec<String>) -> AppResult<()> {
     }
     if cli.version {
         return print_version();
+    }
+    let is_stdio = !matches!(
+        cli.transport.as_str(),
+        "http" | "streamable-http" | "streamable_http"
+    );
+    if is_stdio && (cli.host != "127.0.0.1" || cli.port != 9100) {
+        eprintln!("[warn] --host/--port are ignored when --transport stdio");
     }
     let policy = mcp::server::McpPolicy {
         profile: mcp::profile::McpProfile::parse(&cli.profile),

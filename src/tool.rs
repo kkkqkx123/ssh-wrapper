@@ -4,10 +4,9 @@
 //! tools. Design mirrors wf-agent's "registry + executor + structured result"
 //! skeleton in the minimal form this CLI needs: a single-source tool
 //! definition table, one `execute_tool` dispatcher (all tools execute
-//! remotely over SSH/SFTP), and a stable `ToolResult` JSON contract.
-//!
-//! See `docs/plan/remote-tool-execution-plan.md` and
-//! `docs/plan/wf-agent-integration-plan.md`.
+//! remotely over SSH/SFTP), and a stable `ToolResult` JSON contract. MCP reuses
+//! the same table, so capability and schemas never diverge between the two
+//! surfaces.
 
 pub mod cli;
 pub mod context;

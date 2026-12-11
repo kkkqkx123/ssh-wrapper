@@ -94,7 +94,17 @@ fn run_tool(cli: &ToolCli, tool: &str) -> AppResult<()> {
     let timeout_ms = resolve_timeout(cli.timeout_ms, &args_value);
 
     if !cli.global.no_cache {
-        match crate::daemon::request_daemon_tool(&cli.global.config_path, &connection_name, tool, &args_value, timeout_ms, cli.global.cache_ttl_ms, cli.dry_run, cli.max_output_bytes) {
+        match crate::daemon::request_daemon_tool(
+            &cli.global.config_path,
+            &connection_name,
+            tool,
+            &args_value,
+            timeout_ms,
+            cli.global.cache_ttl_ms,
+            cli.global.insecure_skip_host_key,
+            cli.dry_run,
+            cli.max_output_bytes,
+        ) {
             Ok(value) => {
                 let mut result: ToolResult = serde_json::from_value(value)?;
                 result.tool = tool.to_string();

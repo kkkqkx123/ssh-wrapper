@@ -15,7 +15,11 @@ pub struct ShellArgs {
 }
 
 pub fn parse_shell_args(argv: Vec<String>) -> AppResult<ShellArgs> {
-    let global = crate::args::parse_global_args(argv)?;
+    let mut global = crate::args::parse_global_args(argv)?;
+    let mut args = global.args.clone();
+    let (help, version) = crate::args::take_help_version(&mut args);
+    global.help |= help;
+    global.version |= version;
     if global.help || global.version {
         return Ok(ShellArgs {
             global,
@@ -23,13 +27,16 @@ pub fn parse_shell_args(argv: Vec<String>) -> AppResult<ShellArgs> {
             directory: None,
         });
     }
-    let mut args = global.args.clone();
     let connection_option = crate::args::take_option(&mut args, &["--connection", "-c"])?;
     let directory = crate::args::take_option(&mut args, &["--directory", "-d"])?;
-    let connection_positional = crate::args::take_positional(&mut args, "connectionName")?;
-    crate::args::ensure_no_mixed(&connection_option, &connection_positional, "connectionName")?;
-    crate::args::ensure_no_unknown_options(&args)?;
-    crate::args::ensure_no_extra_positionals(&args)?;
+    let positionals = crate::args::take_positionals(&mut args)?;
+    let connection_positional = positionals.first().cloned();
+    if positionals.len() > 1 {
+        return Err(AppError::new(format!(
+            "Unexpected extra positional arguments: {}",
+            positionals[1..].join(" ")
+        )));
+    }
     let connection_name = connection_option.or(connection_positional).ok_or_else(|| {
         AppError::new(
             "The required parameter connectionName is missing. Use --help to view the instructions",
