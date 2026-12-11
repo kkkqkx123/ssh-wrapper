@@ -8,6 +8,7 @@ pub const CODE_SYNC_LOCK_HELD: &str = "sync-lock-held";
 pub const CODE_SYNC_LEASE_HELD: &str = "sync-lease-held";
 pub const CODE_SYNC_BASELINE_CHANGED: &str = "sync-baseline-changed";
 pub const CODE_DAEMON_CONNECTION_CLOSED: &str = "daemon-connection-closed";
+pub const CODE_EXEC_CHANNEL_OPEN_FAILED: &str = "exec-channel-open-failed";
 
 #[derive(Debug, Clone)]
 pub struct AppError {
@@ -56,6 +57,17 @@ impl AppError {
 
     pub fn is_daemon_connection_closed(&self) -> bool {
         self.code == CODE_DAEMON_CONNECTION_CLOSED
+    }
+
+    /// Marks an exec failure that happened before the session channel was
+    /// open, so the command is guaranteed not to have reached the remote
+    /// side. Only such failures are safe to retry automatically.
+    pub fn exec_channel_open_failed(message: impl Into<String>) -> Self {
+        Self::coded(CODE_EXEC_CHANNEL_OPEN_FAILED, message)
+    }
+
+    pub fn is_exec_channel_open_failed(&self) -> bool {
+        self.code == CODE_EXEC_CHANNEL_OPEN_FAILED
     }
 
     pub fn with_exit_code(mut self, exit_code: i32) -> Self {
@@ -152,6 +164,16 @@ mod tests {
         assert_eq!(error.to_json()["error"], CODE_DAEMON_CONNECTION_CLOSED);
         assert_eq!(error.to_string(), "Daemon connection closed unexpectedly");
         assert!(!AppError::new("other").is_daemon_connection_closed());
+    }
+
+    #[test]
+    fn exec_channel_open_failed_is_code_keyed() {
+        let error = AppError::exec_channel_open_failed("channel closed");
+        assert!(error.is_exec_channel_open_failed());
+        assert_eq!(error.to_json()["error"], CODE_EXEC_CHANNEL_OPEN_FAILED);
+        // Non-zero exit code errors and generic failures must never match.
+        assert!(!AppError::new("[exit code] 2").is_exec_channel_open_failed());
+        assert!(!error.is_daemon_connection_closed());
     }
 
     #[test]

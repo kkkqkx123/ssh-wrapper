@@ -365,12 +365,15 @@ pub async fn exec_capture(
     max_output_bytes: usize,
 ) -> AppResult<ExecOutcome> {
     let started = std::time::Instant::now();
-    let mut channel = session.channel_open_session().await.map_err(|error| {
-        AppError::new(format!(
-            "Failed to open session channel on {}: {}",
-            connection.name, error
-        ))
-    })?;
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .map_err(|error| {
+            AppError::exec_channel_open_failed(format!(
+                "Failed to open session channel on {}: {}",
+                connection.name, error
+            ))
+        })?;
     if pty {
         channel
             .request_pty(true, "xterm", 80, 24, 0, 0, &[])

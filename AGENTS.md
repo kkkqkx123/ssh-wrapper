@@ -20,7 +20,7 @@ authoritative for it. Do not restate command surfaces in this file.
 | `forward.rs` | Local port forwarding |
 | `manifest.rs` | Sync manifest, glob filter, local scan, git change set, diff |
 | `bundle.rs` | Tar package build/deploy, archive safety scan, overlay/swap |
-| `sync.rs` | Sync modes, profile config, incremental/artifact orchestration |
+| `sync/` (`mod`, `profile`, `lock`, `remote`, `modes`, `hooks`, `summary`) | Sync entrypoint, profile config, lease protocol, remote file ops, mode orchestration |
 | `tool.rs`, `tool/` | Tool table, policy, executor, CLI action, result rendering |
 | `mcp.rs`, `mcp/` | MCP transport, handler, profile-to-capability mapping |
 | `utils.rs` | Path helpers, timeouts, file locking, remote quoting |
@@ -79,7 +79,14 @@ authoritative for it. Do not restate command surfaces in this file.
   version; a stale daemon is replaced instead of reused.
 - The daemon serves each client connection on its own thread; the state lock
   guards pool mutation, config reload, and entry checkout only, and never
-  spans remote execution.
+  spans remote execution. Requests for the same connection key serialize on a
+  per-key guard across checkout→execute→put-back; different keys stay
+  concurrent. Never wait on a per-key guard while holding the state lock.
+- Daemon exec retry keys on the structured `exec-channel-open-failed` error
+  code: only failures before the session channel opened are retried (the
+  command cannot have reached the remote side). A failure after command
+  dispatch — PTY/exec request or output reading — never retries, so
+  non-idempotent commands cannot run twice.
 - Pooled transfers run under `DAEMON_TRANSFER_TIMEOUT_MS`; they must not
   borrow the exec default timeout.
 - Unix and Windows daemons are separate implementations; `interprocess` is a

@@ -87,6 +87,19 @@ pub struct DaemonShared {
     pub state: DaemonState,
     pub last_activity_at: Instant,
     pub stop_requested: bool,
+    /// Per-connection-key mutual exclusion. The sentinel is held across the
+    /// whole checkout→execute→put-back cycle so requests for the same pooled
+    /// connection serialize instead of each building a fresh one. The leaked
+    /// per-key mutex keeps the guard type `'static`; the count of live keys
+    /// is bounded by distinct connections in the config.
+    pub per_key_guards: HashMap<String, Arc<KeyMutex>>,
+}
+
+type KeyMutex = &'static std::sync::Mutex<()>;
+
+struct KeyGuard {
+    sentinel: Arc<KeyMutex>,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 pub type SharedDaemonState = Arc<Mutex<DaemonShared>>;
@@ -527,6 +540,7 @@ pub fn run_daemon(argv: Vec<String>) -> AppResult<()> {
         state: DaemonState::new(&bound_config_path)?,
         last_activity_at: Instant::now(),
         stop_requested: false,
+        per_key_guards: HashMap::new(),
     }));
     loop {
         let (wait_ms, stop_requested) = {
@@ -586,6 +600,7 @@ pub fn run_daemon(argv: Vec<String>) -> AppResult<()> {
         state: DaemonState::new(&bound_config_path)?,
         last_activity_at: Instant::now(),
         stop_requested: false,
+        per_key_guards: HashMap::new(),
     }));
     loop {
         {
@@ -737,17 +752,89 @@ fn serve_daemon_stream<S: Read + Write>(
         });
     }
     let request: DaemonRequest = serde_json::from_value(raw_value)?;
-    let prepared = prepare_daemon_request(&request, bound_config_path, shared)?;
-    let (response, restore) = execute_prepared(prepared)?;
-    if let Some((key, entry, ttl_ms)) = restore {
+    let meta = prepare_daemon_request(&request, bound_config_path, shared)?;
+    // Serialize requests for the same pooled connection key; different keys
+    // stay concurrent. The guard is acquired without holding the global
+    // state lock so a waiting worker cannot block pool mutations.
+    let key_guard = acquire_key_guard(shared, &meta.key);
+    let key = meta.key.clone();
+    let outcome = execute_with_guard(shared, meta);
+    release_key_guard(shared, &key, key_guard);
+    outcome
+}
+
+/// Lock-free phase of a request (per-key guard held): pool checkout, remote
+/// execution, and pool restore.
+fn execute_with_guard(shared: &SharedDaemonState, meta: PreparedMeta) -> AppResult<DaemonResponse> {
+    let key = meta.key.clone();
+    let ttl_ms = meta.ttl_ms;
+    let entry = checkout_entry(shared, &meta)?;
+    let (response, restore) = execute_prepared(meta, entry)?;
+    if let Some(entry) = restore {
         put_back_entry(shared, key, entry, ttl_ms);
     }
     Ok(response)
 }
 
+/// Takes the per-key sentinel from the registry without holding it, then
+/// blocks on the per-key mutex outside the global state lock.
+fn acquire_key_guard(shared: &SharedDaemonState, key: &str) -> KeyGuard {
+    let sentinel = {
+        let mut guard = lock_daemon(shared);
+        guard
+            .per_key_guards
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Box::leak(Box::new(std::sync::Mutex::new(())))))
+            .clone()
+    };
+    let mutex: KeyMutex = *sentinel;
+    let lock = mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    KeyGuard {
+        sentinel,
+        _lock: lock,
+    }
+}
+
+/// Releases the per-key guard and drops the registry entry when no other
+/// holder exists, so the registry does not grow with key churn.
+fn release_key_guard(shared: &SharedDaemonState, key: &str, guard: KeyGuard) {
+    // The guard holds the only non-registry sentinel clone; detect "last
+    // holder" before dropping anything.
+    let last_holder = Arc::strong_count(&guard.sentinel) == 2;
+    drop(guard);
+    if last_holder {
+        lock_daemon(shared).per_key_guards.remove(key);
+    }
+}
+
+/// Lock-held checkout: remove the pooled entry for the key, or build a fresh
+/// connection (outside the global lock) when the pool is empty. The per-key
+/// guard guarantees no other request for this key is in flight, so an empty
+/// pool cannot race with another checkout of the same key.
+fn checkout_entry(shared: &SharedDaemonState, meta: &PreparedMeta) -> AppResult<PoolEntry> {
+    let existing = {
+        let mut guard = lock_daemon(shared);
+        guard.last_activity_at = Instant::now();
+        guard.state.connections.remove(&meta.key)
+    };
+    if let Some(entry) = existing {
+        return Ok(entry);
+    }
+    let session = block_with_timeout(
+        &meta.runtime,
+        meta.request.timeout.unwrap_or(30000),
+        connect_russh(&meta.configs, &meta.connection, &meta.host_key),
+    )?;
+    Ok(PoolEntry {
+        session,
+        last_used_at: Instant::now(),
+        ttl_ms: meta.ttl_ms,
+    })
+}
+
 /// Everything a worker thread needs to execute one request without touching
 /// the shared daemon state.
-struct PreparedRequest {
+struct PreparedMeta {
     key: String,
     ttl_ms: u64,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -755,16 +842,15 @@ struct PreparedRequest {
     connection: Connection,
     host_key: crate::known_hosts::HostKeyContext,
     request: DaemonRequest,
-    entry: PoolEntry,
 }
 
-/// Lock-held phase of a request: config reload, policy validation, and pool
-/// entry checkout. Remote execution happens afterwards without the lock.
+/// Lock-held phase of a request: config reload, policy validation, and key
+/// resolution. Pool checkout happens afterwards under the per-key guard.
 fn prepare_daemon_request(
     request: &DaemonRequest,
     bound_config_path: &Path,
     shared: &SharedDaemonState,
-) -> AppResult<PreparedRequest> {
+) -> AppResult<PreparedMeta> {
     let mut guard = lock_daemon(shared);
     let state = &mut guard.state;
     let request_config_path = path_absolute(&request.config_path)?;
@@ -813,26 +899,7 @@ fn prepare_daemon_request(
         &connection,
         insecure,
     )?;
-    if !state.connections.contains_key(&key) {
-        let session = block_with_timeout(
-            &state.runtime,
-            request.timeout.unwrap_or(30000),
-            connect_russh(&state.configs, &connection, &host_key),
-        )?;
-        state.connections.insert(
-            key.clone(),
-            PoolEntry {
-                session,
-                last_used_at: Instant::now(),
-                ttl_ms,
-            },
-        );
-    }
-    let entry = state
-        .connections
-        .remove(&key)
-        .ok_or_else(|| AppError::new("Connection pool entry disappeared"))?;
-    Ok(PreparedRequest {
+    Ok(PreparedMeta {
         key,
         ttl_ms,
         runtime: Arc::clone(&state.runtime),
@@ -840,25 +907,23 @@ fn prepare_daemon_request(
         connection,
         host_key,
         request: request.clone(),
-        entry,
     })
 }
 /// Lock-free phase of a request: remote execution on the checked-out pool
 /// entry. Returns the response plus the entry to restore; a discarded entry
 /// (timeout) is disconnected instead of being returned to the pool.
 fn execute_prepared(
-    prepared: PreparedRequest,
-) -> AppResult<(DaemonResponse, Option<(String, PoolEntry, u64)>)> {
-    let PreparedRequest {
-        key,
-        ttl_ms,
+    meta: PreparedMeta,
+    mut entry: PoolEntry,
+) -> AppResult<(DaemonResponse, Option<PoolEntry>)> {
+    let PreparedMeta {
         runtime,
         configs,
         connection,
         host_key,
         request,
-        mut entry,
-    } = prepared;
+        ..
+    } = meta;
     let operation = request.operation.clone();
     match operation.as_str() {
         "tool" => {
@@ -913,7 +978,7 @@ fn execute_prepared(
                 discard_entry(&runtime, entry);
                 Ok((response, None))
             } else {
-                Ok((response, Some((key, entry, ttl_ms))))
+                Ok((response, Some(entry)))
             }
         }
         "execute" => {
@@ -935,7 +1000,12 @@ fn execute_prepared(
                 ),
             ) {
                 Ok(stdout) => stdout,
-                Err(error) => {
+                // Retry only when the session channel never opened: the
+                // command is guaranteed not to have reached the remote side.
+                // Failures after dispatch (PTY/exec request, output reading)
+                // surface as-is — retrying could run a non-idempotent command
+                // twice.
+                Err(error) if error.is_exec_channel_open_failed() => {
                     let _ = block_with_timeout(&runtime, timeout, async {
                         entry
                             .session
@@ -969,6 +1039,7 @@ fn execute_prepared(
                     entry.session = session;
                     stdout
                 }
+                Err(error) => return Err(error),
             };
             Ok((
                 DaemonResponse {
@@ -978,7 +1049,7 @@ fn execute_prepared(
                     tool_result: None,
                     version: None,
                 },
-                Some((key, entry, ttl_ms)),
+                Some(entry),
             ))
         }
         "upload" => {
@@ -1003,7 +1074,7 @@ fn execute_prepared(
                     tool_result: None,
                     version: None,
                 },
-                Some((key, entry, ttl_ms)),
+                Some(entry),
             ))
         }
         "download" => {
@@ -1031,7 +1102,7 @@ fn execute_prepared(
                     tool_result: None,
                     version: None,
                 },
-                Some((key, entry, ttl_ms)),
+                Some(entry),
             ))
         }
         _ => unreachable!("operation validated during prepare"),
@@ -1228,6 +1299,42 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn per_key_guard_serializes_same_key_and_cleans_registry() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"[{"name":"devs","host":"127.0.0.1","username":"root","password":"p"}]"#,
+        )
+        .unwrap();
+        let shared: SharedDaemonState = Arc::new(Mutex::new(DaemonShared {
+            state: DaemonState::new(&config_path).unwrap(),
+            last_activity_at: Instant::now(),
+            stop_requested: false,
+            per_key_guards: HashMap::new(),
+        }));
+        let guard = acquire_key_guard(&shared, "conn-a");
+        assert_eq!(lock_daemon(&shared).per_key_guards.len(), 1);
+        // A second acquire for the same key blocks until the first releases;
+        // it must not create a second registry entry or proceed early.
+        let worker_shared = Arc::clone(&shared);
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let inner = acquire_key_guard(&worker_shared, "conn-a");
+            proceed_tx.send(()).unwrap();
+            release_key_guard(&worker_shared, "conn-a", inner);
+        });
+        assert!(proceed_rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release_key_guard(&shared, "conn-a", guard);
+        proceed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second holder should proceed after the first releases");
+        worker.join().unwrap();
+        // Releasing the last guard removes the registry entry entirely.
+        assert!(lock_daemon(&shared).per_key_guards.is_empty());
+    }
+
     #[test]
     fn daemon_start_lock_serializes_concurrent_starters() {
         let dir = tempdir().unwrap();
