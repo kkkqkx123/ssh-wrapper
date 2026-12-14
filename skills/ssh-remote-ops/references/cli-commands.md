@@ -1,46 +1,47 @@
-# CLI 命令参考
+# CLI Command Reference
 
-运行 `ssh-wrapper help <command>` 获取二进制内置参考（与二进制不一致时以二进制为准）。
+Run `ssh-wrapper help <command>` for the binary's built-in reference (the binary is authoritative when they disagree).
 
-## 全局选项
+## Global options
 
-| 选项 | 含义 |
+| Option | Meaning |
 |---|---|
-| `--config <path>` | 配置文件路径（默认 `~/.agent-ssh-cli/config.json`，或 `$AGENT_SSH_CONFIG`） |
-| `--no-cache` | 绕过 daemon，每次新建 SSH 连接 |
-| `--cache-ttl <ms>` | daemon 连接池 TTL（默认 180000） |
-| `--insecure-skip-host-key` | 跳过主机密钥校验（不安全，仅调试） |
-| `-h` / `--help`、`-v` / `--version` | 帮助 / 版本 |
+| `--config <path>` | Config file path (default `~/.agent-ssh-cli/config.json`, or `$AGENT_SSH_CONFIG`) |
+| `--no-cache` | Bypass the daemon, create a fresh SSH connection each time |
+| `--cache-ttl <ms>` | Daemon connection-pool TTL (default 180000) |
+| `--insecure-skip-host-key` | Skip host-key verification (insecure, debugging only) |
+| `-h` / `--help`, `-v` / `--version` | Help / version |
 
-- `--name=value` 形式到处可用；值可再含 `=`。
-- 一个字段要么 positional 要么具名，不能两者同时、不能重复。
-- 各命令拒绝不认识的全局开关而不是忽略：`list`/`stop-daemon` 拒绝
-  `--no-cache`/`--cache-ttl`/`--insecure-skip-host-key`；`shell`/`forward` 拒绝前两个；
-  `sync` 拒绝 `--no-cache`/`--cache-ttl`（sync 永远走独立连接）。
-- 旧别名：`sshls`/`sshx`/`sshupload`/`sshdownload` 分别对应 `list`/`exec`/`upload`/`download`。
+- The `--name=value` form works everywhere; values may contain `=`.
+- A field is filled either positionally or by name, never both and never twice.
+- Commands reject switches they do not honour instead of ignoring them: `list`/`stop-daemon`
+  reject `--no-cache`/`--cache-ttl`/`--insecure-skip-host-key`; `shell`/`forward` reject the
+  first two; `sync` rejects `--no-cache`/`--cache-ttl` (sync always uses a dedicated connection).
+- Legacy aliases: `sshls`/`sshx`/`sshupload`/`sshdownload` map to `list`/`exec`/`upload`/`download`.
 
 ## init-config
 
 `ssh-wrapper init-config [--config <path>] [--force]`
 
-从内嵌示例生成配置文件（无需源码 checkout）。已存在时保留，除非 `--force`。
+Generate a config file from the embedded example (no source checkout needed). Existing files
+are preserved unless `--force`.
 
 ## list
 
-`ssh-wrapper list` — 恒输出 JSON 数组（name/host/port/username），不接受 `--json`。
+`ssh-wrapper list` — always prints a JSON array (name/host/port/username); does not accept `--json`.
 
 ## exec
 
 ```bash
-ssh-wrapper exec [全局选项] -c <连接> [--command <cmd> | --command-file <path>]
-                 [-d <远程目录>] [-t <ms>] [--pty|--no-pty] [命令]
+ssh-wrapper exec [global options] -c <connection> [--command <cmd> | --command-file <path>]
+                 [-d <remote dir>] [-t <ms>] [--pty|--no-pty] [command]
 ```
 
-- 命令可 positional 或 `--command`；多行脚本用 `--command-file <本地文件>`。
-- `-d` 先 cd 再执行；默认超时 30000 ms。
-- 非零远程退出码 → 本地报错，消息包含 stdout、stderr、退出码。
-- 受连接的 `commandWhitelist`/`commandBlacklist` 正则策略约束。
-- 示例：
+- The command may be positional or via `--command`; use `--command-file <local file>` for multi-line scripts.
+- `-d` changes directory before execution; default timeout 30000 ms.
+- A non-zero remote exit code is reported as a local error whose message includes stdout, stderr, and exit code.
+- Subject to the connection's `commandWhitelist`/`commandBlacklist` regex policy.
+- Examples:
   ```bash
   ssh-wrapper exec myserver "uptime"
   ssh-wrapper exec -c myserver -d /var/log "tail -n 20 app.log"
@@ -50,75 +51,75 @@ ssh-wrapper exec [全局选项] -c <连接> [--command <cmd> | --command-file <p
 ## upload / download
 
 ```bash
-ssh-wrapper upload   [全局选项] -c <连接> -l <本地路径> -r <远程路径>
-ssh-wrapper download [全局选项] -c <连接> -r <远程路径> -l <本地路径>
+ssh-wrapper upload   [global options] -c <connection> -l <local path> -r <remote path>
+ssh-wrapper download [global options] -c <connection> -r <remote path> -l <local path>
 ```
 
-- 目录递归传输，自动创建缺失父目录。
-- 上传 1 MiB 分块，先写 `<remotePath>.part` 校验大小后原子改名；中断后重试
-  从已传偏移续传；上传跳过 `*.part`、`*.part.meta`。
-- daemon 路径下传输总上限 24 h（不受 exec 的 30 s 默认超时影响）；池化下载在
-  stderr 报进度；`--no-cache` 下载无总超时。
-- 本地路径必须满足连接的 `allowedLocalPaths`（空数组 = 不限制）。
+- Recursive directory transfer; missing parent directories are created automatically.
+- Uploads use 1 MiB chunks, first write `<remotePath>.part`, verify size, then atomically rename;
+  interrupted uploads resume from the already-transferred offset on retry; uploads skip `*.part` and `*.part.meta`.
+- Under the daemon path the transfer total cap is 24 h (not affected by exec's 30 s default timeout);
+  pooled downloads report progress on stderr; downloads under `--no-cache` have no total timeout.
+- Local paths must satisfy the connection's `allowedLocalPaths` (empty array = unrestricted).
 
 ## shell
 
-`ssh-wrapper shell -c <连接> [-d <目录>]` — 独立连接的交互式会话，需要本地 TTY，
-仅 Unix（Windows 明确报错）；命令策略不适用；透传远程退出码。Agent 不要调用。
+`ssh-wrapper shell -c <connection> [-d <dir>]` — interactive session on a dedicated connection,
+requires a local TTY; Unix only (explicit error on Windows); command policy does not apply;
+passes through the remote exit code. Agents must not invoke this.
 
 ## forward
 
-`ssh-wrapper forward -c <连接> -L <本地端口>:<目标端口>`（三段式
-`-L <本地端口>:[<目标主机>:]<目标端口>` 可达远程侧任意主机）。`-L` 可重复；
-别名 `--local`；监听 127.0.0.1，Ctrl-C 停止。不支持 `-R`/`-D`。
+`ssh-wrapper forward -c <connection> -L <local port>:<target port>` (three-segment form
+`-L <local port>:[<target host>:]<target port>` reaches any host on the remote side). `-L` may
+repeat; alias `--local`; listens on 127.0.0.1; Ctrl-C stops. `-R`/`-D` are not supported.
 
 ## tool / mcp-serve
 
-`ssh-wrapper tool`（`list` / `run` / `schema`）与 `ssh-wrapper mcp-serve` 是面向
-Agent 的结构化接口，详见
-[tool-interface.md](tool-interface.md) 与
-[mcp-integration.md](mcp-integration.md)。
+`ssh-wrapper tool` (`list` / `run` / `schema`) and `ssh-wrapper mcp-serve` are the
+structured interfaces for Agents; see [tool-interface.md](tool-interface.md) and
+[mcp-integration.md](mcp-integration.md).
 
 ## stop-daemon
 
-`ssh-wrapper stop-daemon` — 停止绑定到解析出的配置路径的后台 daemon。
+`ssh-wrapper stop-daemon` — stop the background daemon bound to the resolved config path.
 
-## 退出码
+## Exit codes
 
-| 码 | 含义 |
+| Code | Meaning |
 |---|---|
-| 0 | 成功（`tool run` 调用本身成功也算，工具成败看 JSON `success` 字段） |
-| 1 | 一般错误 |
-| 4 | sync 并发冲突（本地锁、远程 lease 或基线变更） |
+| 0 | Success (`tool run` counts as success when the invocation itself succeeds; tool success/failure is in the JSON `success` field) |
+| 1 | General error |
+| 4 | Sync concurrency conflict (local lock, remote lease, or baseline change) |
 
-## 配置文件
+## Config file
 
-路径：`~/.agent-ssh-cli/config.json`（可用 `--config` 或 `AGENT_SSH_CONFIG` 覆盖）。
-每条连接一个对象，常用字段：
+Path: `~/.agent-ssh-cli/config.json` (overridable via `--config` or `AGENT_SSH_CONFIG`).
+One object per connection; common fields:
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `name` / `host` / `port` / `username` | 连接标识（name 即 `-c` 的值） |
-| `privateKey` / `passphrase` | 密钥认证 |
-| `password` / `passwordRef` | 密码认证；`passwordRef: "ssh-wrapper:<连接名>"` 引用 `<config 目录>/secrets.json` 中的加密密码（密钥存同目录 `secret.key`）。加密仅防随手明文窥视，不是强静态加密 |
-| `jumpHost` | 跳板连接名（可链式） |
-| `socksProxy` | 如 `socks5://127.0.0.1:1080` |
-| `pty` | 布尔，每次 exec 是否请求 PTY |
-| `keepaliveIntervalSecs` | 保活间隔 |
-| `allowedLocalPaths` | 传输/同步允许触碰的本地路径白名单；空 = 不限制 |
-| `commandWhitelist` / `commandBlacklist` | 远程命令正则白/黑名单，作用于整条命令字符串；白名单必须匹配且黑名单必须不匹配；不适用于交互 shell |
-| `toolAllowlist` / `toolDenylist` | 工具准入；**缺失或空 allowlist = 拒绝一切工具** |
-| `toolRemoteRoots` | 限制工具路径参数到列出的根内；路径须绝对或 `~/` 相对 |
+| `name` / `host` / `port` / `username` | Connection identity (`name` is the value passed to `-c`) |
+| `privateKey` / `passphrase` | Key-based authentication |
+| `password` / `passwordRef` | Password authentication; `passwordRef: "ssh-wrapper:<connection name>"` references an encrypted password in `<config dir>/secrets.json` (key stored alongside as `secret.key`). Encryption only guards against casual plaintext inspection, not strong at-rest encryption |
+| `jumpHost` | Jump-host connection name (chainable) |
+| `socksProxy` | e.g. `socks5://127.0.0.1:1080` |
+| `pty` | Boolean, whether to request a PTY on every exec |
+| `keepaliveIntervalSecs` | Keepalive interval |
+| `allowedLocalPaths` | Local path allowlist touched by transfer/sync; empty = unrestricted |
+| `commandWhitelist` / `commandBlacklist` | Remote-command regex allow/deny lists applied to the whole command string; whitelist must match and blacklist must not; does not apply to interactive shells |
+| `toolAllowlist` / `toolDenylist` | Tool admission; **missing or empty allowlist = deny all tools** |
+| `toolRemoteRoots` | Restrict tool path arguments to the listed roots; paths must be absolute or `~/`-relative |
 
-其他文件：`<config 目录>/known_hosts.json`（TOFU 主机密钥指纹，SHA-256）、
-`secrets.json` + `secret.key`、`sync.json`（sync profile）、`locks/`（本地同步锁）。
+Other files: `<config dir>/known_hosts.json` (TOFU host-key fingerprints, SHA-256),
+`secrets.json` + `secret.key`, `sync.json` (sync profiles), `locks/` (local sync locks).
 
-主机密钥首次连接自动记录；不匹配则失败并附缓解指引。daemon 会在配置文件变更时
-自动重载；改完配置无需重启。
+Host keys are recorded on first connection; a mismatch fails with mitigation guidance.
+The daemon auto-reloads when the config file changes; no restart needed after edits.
 
-## 常见错误排查
+## Common error troubleshooting
 
-- `exec` 报错含 stderr/退出码 → 按消息内容修命令；命令被策略拒时会明确提示。
-- 传输失败中断 → 直接重试同一命令即可续传（上传）。
-- 连接超时/挂起 → 先 `ssh-wrapper stop-daemon` 再重试；怀疑主机密钥变更时看
-  `known_hosts.json` 的报错指引，不要随手加 `--insecure-skip-host-key`。
+- `exec` errors include stderr/exit code → fix the command per the message; policy rejection states the reason explicitly.
+- Interrupted transfers → retry the same command to resume (uploads).
+- Connection timeout/hang → run `ssh-wrapper stop-daemon` then retry; on suspected host-key change,
+  follow the `known_hosts.json` error guidance rather than casually adding `--insecure-skip-host-key`.

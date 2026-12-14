@@ -1,95 +1,106 @@
 ---
 name: ssh-remote-ops
 description: |
-  使用 ssh-wrapper 二进制安全地操作远程主机：远程执行命令、读写/传输文件、搜索远程文件系统、按 profile 同步部署项目，或将远程工具以 MCP 服务接入 AI Agent。
-  当用户需要连接或操作远程服务器（SSH）、上传下载文件到服务器、远程执行命令、部署/同步项目到远程主机、本地端口转发，或配置/使用 ssh-wrapper 时触发。
-  触发词：ssh-wrapper、远程执行、远程服务器、SSH 命令、上传到服务器、下载远程文件、远程文件操作、同步部署、远程部署、mcp-serve。
+  Use the ssh-wrapper binary to operate remote hosts safely: run remote commands, read/write and
+  transfer files, search the remote filesystem, sync/deploy projects by profile, or expose remote
+  tools to AI Agents as an MCP service.
+  Trigger when the user needs to connect to or operate a remote server (SSH), upload/download files
+  to a server, run remote commands, deploy/sync a project to a remote host, forward local ports,
+  or configure/use ssh-wrapper.
+  Trigger words: ssh-wrapper, remote exec, remote server, SSH command, upload to server, download
+  remote file, remote file operations, sync deploy, remote deploy, mcp-serve.
 allowed-tools: Bash(ssh-wrapper:*) Bash(echo:*) Bash(which:*)
 ---
 
 # ssh-remote-ops
 
-通过 `ssh-wrapper` 操作远程主机。它是一个 JSON 配置驱动的 SSH 封装工具：
-凭据只存在配置文件中，永远不出现在命令行；后台 daemon 池化连接，重复调用不重复握手。
+Operate remote hosts through `ssh-wrapper`. It is a JSON-config-driven SSH wrapper: credentials
+live only in the config file and never appear on the command line; a background daemon pools
+connections so repeated calls do not re-handshake.
 
-## 权威来源
+## Authoritative source
 
-当本 Skill 与实际二进制不一致时，以二进制为准：
+When this Skill disagrees with the actual binary, the binary wins:
 
-- `ssh-wrapper help <command>` — 内置命令参考
-- `ssh-wrapper tool list --json` — 实时工具表与输入 schema
-- 仓库内 `docs/user-guide/` 与 `example.config.json` / `example.sync.json`
+- `ssh-wrapper help <command>` — built-in command reference
+- `ssh-wrapper tool list --json` — live tool table and input schemas
+- `docs/user-guide/` in the repo plus `example.config.json` / `example.sync.json`
 
-## Step 1: 环境检查
+## Step 1: Environment check
 
-1. 确认二进制存在：`which ssh-wrapper` 或 `ssh-wrapper -v`。
-   不存在时：若在项目源码目录内，`cargo build --release` 构建后将
-   `target/release/ssh-wrapper` 加入 PATH 或直接用全路径调用；否则告知用户安装。
-2. 查看可用连接：`ssh-wrapper list`（恒为 JSON 数组，字段 name/host/port/username）。
-3. 无连接或列表为空 → 引导配置：
-   - `ssh-wrapper init-config [--config <path>] [--force]` 生成示例配置；
-   - 编辑 `<config 目录>/config.json`，填入 host/port/username 与认证方式
-     （`privateKey` 或 `passwordRef` 引用加密 secrets，不写明文密码）；
-   - 完整字段与安全策略见 [references/cli-commands.md](references/cli-commands.md)。
+1. Confirm the binary exists: `which ssh-wrapper` or `ssh-wrapper -v`.
+   If absent: when inside the project source tree, build with `cargo build --release` and add
+   `target/release/ssh-wrapper` to PATH or call it by full path; otherwise tell the user to install.
+2. List available connections: `ssh-wrapper list` (always a JSON array with name/host/port/username).
+3. No connections or empty list → guide configuration:
+   - `ssh-wrapper init-config [--config <path>] [--force]` to generate an example config;
+   - edit `<config dir>/config.json`, fill in host/port/username and an auth method
+     (`privateKey` or `passwordRef` referencing encrypted secrets, no plaintext passwords);
+   - full field and security-policy details in [references/cli-commands.md](references/cli-commands.md).
 
-## Step 2: 选择接口
+## Step 2: Choose an interface
 
-| 需求 | 用什么 |
+| Need | Use |
 |---|---|
-| 一次性命令（查状态、看日志、重启服务） | `exec` |
-| 单文件/目录上传下载 | `upload` / `download` |
-| 多步结构化远程操作（读/写/搜索/改文件、打补丁） | `tool run <tool> --args-stdin` |
-| 项目级同步/部署（bundle/incremental/artifact） | `sync` |
-| 把远程工具作为 MCP 服务长期接入 Agent | `mcp-serve` |
-| 本地端口转发 | `forward` |
-| 交互式人工调试 | `shell`（需 TTY，Agent 不要调用） |
+| One-off command (status check, log tail, service restart) | `exec` |
+| Single file/directory upload or download | `upload` / `download` |
+| Multi-step structured remote ops (read/write/search/edit files, apply patches) | `tool run <tool> --args-stdin` |
+| Project-level sync/deploy (bundle/incremental/artifact) | `sync` |
+| Expose remote tools to an Agent as an MCP service long-term | `mcp-serve` |
+| Local port forwarding | `forward` |
+| Interactive manual debugging | `shell` (needs TTY; Agents must not invoke) |
 
-接口详情：CLI 见 [references/cli-commands.md](references/cli-commands.md)，
-tool 接口见 [references/tool-interface.md](references/tool-interface.md)，
-sync 见 [references/sync-deploy.md](references/sync-deploy.md)，
-MCP 接入见 [references/mcp-integration.md](references/mcp-integration.md)。
+Interface details: CLI in [references/cli-commands.md](references/cli-commands.md),
+tool interface in [references/tool-interface.md](references/tool-interface.md),
+sync in [references/sync-deploy.md](references/sync-deploy.md),
+MCP in [references/mcp-integration.md](references/mcp-integration.md).
 
-## Step 3: 执行与结果判读
+## Step 3: Execution and result reading
 
-- `exec`：非零远程退出码即本地报错（消息含 stdout/stderr/退出码）；退出码 0 = 成功。
-- `tool run`：**退出码恒为 0（只要调用本身成功）**，必须读取 JSON 的 `success`
-  字段判断工具成败；`truncated=true` 时完整输出在 `outputPath` 指向的溢出文件。
-- `sync`：退出码 `4` = 并发冲突（本地锁/远程 lease/基线变更），先跑 `status`
-  或 `--dry-run` 诊断，不要盲目重试。
-- `shell` 透传远程退出码。
+- `exec`: a non-zero remote exit code is reported as a local error (message includes
+  stdout/stderr/exit code); exit code 0 = success.
+- `tool run`: **exit code is always 0 as long as the invocation itself succeeds**; you must read
+  the JSON `success` field to judge tool success/failure; when `truncated=true`, the full output
+  is in the spill file pointed to by `outputPath`.
+- `sync`: exit code `4` = concurrency conflict (local lock/remote lease/baseline change); run
+  `status` or `--dry-run` to diagnose before retrying.
+- `shell` passes through the remote exit code.
 
-## 硬约束
+## Hard constraints
 
-1. **参数不进进程表**：`tool run` 的工具参数只能通过 `--args-stdin` 以 JSON
-   对象从 stdin 传入（如 `echo '{"command":"uptime"}' | ssh-wrapper tool run exec -c <conn> --args-stdin --json`）。
-2. **fail-closed**：连接的 `toolAllowlist` 缺失或为空 = 拒绝一切工具调用。
-   调用被拒时检查配置，不要换命令绕过策略。
-3. **remote roots**：配置了 `toolRemoteRoots` 时，路径参数必须是绝对路径或
-   `~/` 相对路径；裸相对路径被拒绝。
-4. **超时**：默认 30 s；长任务显式加 `-t <ms>`（CLI）或 `timeout_ms`（tool 参数）。
-   池化上传/下载有 24 h 上限；`--no-cache` 下载无总超时。
-5. **输出截断**：默认保留 1 MiB，超出部分写入 `outputPath` 报告的溢出文件，
-   需要完整输出时读取该文件。
-6. **删除危险**：`sync` 的 `delete: mirror` 会删除远端多出的文件（可清 bundle
-   残留），必须显式 `--allow-delete`，删除提示需 `--yes`；先 `--dry-run` 看清单。
-   `dry-run` 不产生任何远端变更、不运行 hooks。
-7. **全局选项位置**：`tool`/`sync`/`mcp-serve` 可放在任意位置；其余命令
-   （list/exec/upload/download/shell/forward/stop-daemon）全局选项必须在
-   positional 参数之前。
-8. **引用语义**：远程命令拼接时 JSON 转义不是 shell 转义；构造远端 shell 命令
-   时注意单引号包裹用户值，避免注入与断词。
-9. **命令策略**：`commandWhitelist`（正则，须匹配）与 `commandBlacklist`
-   （正则，须不匹配）作用于整条命令字符串；`exec` 与 shell 型工具
-   （exec/grep/glob）都受其约束。被拒即被拒，不要试图变形绕过。
-10. **首次连接**：主机密钥 trust-on-first-use 记录到
-    `<config 目录>/known_hosts.json`；密钥不匹配会失败并给出处理指引。
-    `--insecure-skip-host-key` 仅限调试，不要在正常流程中使用。
+1. **Arguments never enter the process table**: `tool run` tool arguments can only be passed as a
+   JSON object on stdin via `--args-stdin` (e.g.
+   `echo '{"command":"uptime"}' | ssh-wrapper tool run exec -c <conn> --args-stdin --json`).
+2. **Fail-closed**: a connection's `toolAllowlist` missing or empty = deny all tool calls.
+   On rejection, inspect the config; do not reshape commands to bypass policy.
+3. **Remote roots**: when `toolRemoteRoots` is configured, path arguments must be absolute or
+   `~/`-relative; bare relative paths are rejected.
+4. **Timeouts**: default 30 s; add `-t <ms>` (CLI) or `timeout_ms` (tool arg) for long tasks.
+   Pooled uploads/downloads cap at 24 h; downloads under `--no-cache` have no total timeout.
+5. **Output truncation**: default 1 MiB retained; the remainder is written to the spill file
+   reported by `outputPath`; read that file when the complete output is needed.
+6. **Dangerous deletes**: sync's `delete: mirror` deletes remote files not present locally
+   (can clear bundle leftovers), requires explicit `--allow-delete`, and the delete prompt
+   needs `--yes`; run `--dry-run` first to see the list. `dry-run` makes no remote changes
+   and runs no hooks.
+7. **Global option placement**: `tool`/`sync`/`mcp-serve` options may appear anywhere; other
+   commands (`list`/`exec`/`upload`/`download`/`shell`/`forward`/`stop-daemon`) require global
+   options before positional arguments.
+8. **Quoting semantics**: JSON escaping is not shell escaping for remote commands; when building
+   remote shell commands, wrap user values in single quotes to avoid injection and word splitting.
+9. **Command policy**: `commandWhitelist` (regex, must match) and `commandBlacklist` (regex,
+   must not match) apply to the whole command string; `exec` and shell-type tools
+   (exec/grep/glob) are all subject to them. Rejected means rejected — do not try to reshape
+   around it.
+10. **First connection**: host keys are trust-on-first-use recorded in
+    `<config dir>/known_hosts.json`; a key mismatch fails with handling guidance.
+    `--insecure-skip-host-key` is debugging-only and must not be used in normal flow.
 
-## Resource 导航
+## Resource navigation
 
-| 文件 | 内容 |
+| File | Content |
 |---|---|
-| [references/cli-commands.md](references/cli-commands.md) | 全部 CLI 命令、全局选项、配置文件、退出码、错误排查 |
-| [references/tool-interface.md](references/tool-interface.md) | `tool list/run/schema`、11 个工具 schema、结果契约、策略 |
-| [references/sync-deploy.md](references/sync-deploy.md) | sync 模式、profile schema、删除/验证/并发、部署故障恢复 |
-| [references/mcp-integration.md](references/mcp-integration.md) | `mcp-serve` stdio/HTTP、readonly/full profile、Agent 接入配置 |
+| [references/cli-commands.md](references/cli-commands.md) | All CLI commands, global options, config file, exit codes, troubleshooting |
+| [references/tool-interface.md](references/tool-interface.md) | `tool list/run/schema`, 11 tool schemas, result contract, policy |
+| [references/sync-deploy.md](references/sync-deploy.md) | Sync modes, profile schema, delete/verify/concurrency, deploy recovery |
+| [references/mcp-integration.md](references/mcp-integration.md) | `mcp-serve` stdio/HTTP, readonly/full profiles, Agent integration |

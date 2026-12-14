@@ -24,6 +24,16 @@ When this guide and the binary disagree, the binary wins:
 - `example.config.json` and `example.sync.json` are the bundled samples;
   `ssh-wrapper init-config` writes the former into the config directory.
 
+## Install
+
+Build, install, packaging, and uninstall scripts live in `deploy/`
+(see `deploy/README.md`). Quick paths:
+
+```bash
+./deploy/install.sh          # local install to ~/.local/bin (builds if needed)
+./deploy/package.sh          # release tarball in dist/ for download-and-install
+```
+
 ## Where things live
 
 | Path | Purpose |

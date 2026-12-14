@@ -1,43 +1,44 @@
-# Sync 同步与部署
+# Sync and Deploy
 
-`ssh-wrapper sync` 把本地项目树或构建产物集合按 profile 同步到远程根目录。
-profile 存于 `<config 目录>/sync.json`（`--sync-config <path>` 覆盖），引用连接名，
-不存凭据。sync 永远走独立连接，拒绝 `--no-cache`/`--cache-ttl`。
+`ssh-wrapper sync` syncs a local project tree or build-artifact set to a remote root directory
+according to a profile. Profiles live in `<config dir>/sync.json` (`--sync-config <path>` overrides),
+reference connection names, and store no credentials. Sync always uses a dedicated connection and
+rejects `--no-cache`/`--cache-ttl`.
 
-## 模式
+## Modes
 
-| 模式 | 行为 |
+| Mode | Behaviour |
 |---|---|
-| `bundle` | 本地打 tar 包 → 上传 → 远端解压部署 |
-| `incremental` | 只传变更文件（git 变更集或远程 manifest 基线） |
-| `artifact` | 传输 include 列表匹配的产物文件 |
-| `status` | 打印本地树与远程 manifest 的差异，不做任何变更 |
+| `bundle` | Pack local files into a tar archive → upload → unpack on the remote |
+| `incremental` | Transfer only changed files (git change set or remote manifest baseline) |
+| `artifact` | Transfer artifacts matched by the include list |
+| `status` | Print the diff between the local tree and the remote manifest; no changes made |
 
-`artifact` profile 只接受 `artifact` 和 `status` 两种模式。所有模式都要求 profile 名：
+`artifact` profiles accept only `artifact` and `status` modes. Every mode requires a profile name:
 
 ```bash
-ssh-wrapper sync <profile> --mode <模式> [选项]
+ssh-wrapper sync <profile> --mode <mode> [options]
 ```
 
-## 选项
+## Options
 
-| 选项 | 含义 |
+| Option | Meaning |
 |---|---|
-| `--sync-config <path>` | profile 文件路径 |
-| `--since <ref>` | incremental：取 `<ref>..HEAD` 的提交 |
-| `--all` | incremental：同步整个 git 跟踪树 |
-| `--ref <ref>` | bundle：导出指定 git ref（HEAD/分支/commit） |
-| `--dry-run` | 只打印计划；不做任何远端变更、不更新历史 |
-| `--if-changed` | incremental：无变更时退出 0、`changed=false`、不跑 post 命令（CI 友好） |
-| `--allow-delete` | `delete: mirror` 必需 |
-| `--yes` | 删除远端文件前不再提示 |
-| `--keep-prev` | bundle swap：保留被替换的旧树 |
-| `--break-lock` | 移除已存在/过期的远程 lease 后再运行 |
-| `--json` | 输出机器可读摘要 |
+| `--sync-config <path>` | Profile file path |
+| `--since <ref>` | incremental: take commits from `<ref>..HEAD` |
+| `--all` | incremental: sync the whole git-tracked tree |
+| `--ref <ref>` | bundle: export the specified git ref (HEAD/branch/commit) |
+| `--dry-run` | Print the plan only; no remote changes, no history updates |
+| `--if-changed` | incremental: exit 0 with `changed=false` when nothing changed, skip post commands (CI-friendly) |
+| `--allow-delete` | Required for `delete: mirror` |
+| `--yes` | Skip the confirmation prompt before deleting remote files |
+| `--keep-prev` | bundle swap: keep the replaced old tree |
+| `--break-lock` | Remove an existing/expired remote lease before running |
+| `--json` | Machine-readable summary output |
 
-`--json` 摘要含 mode/profile/counts/bytes/`dryRun`/`verified`/`changed` 及
-`verification`/`package`/`diff`/`concurrency` 细节；`changed` 是"是否发生变更"的
-机器可读标志。
+The `--json` summary includes mode/profile/counts/bytes/`dryRun`/`verified`/`changed` plus
+`verification`/`package`/`diff`/`concurrency` details; `changed` is the machine-readable flag
+for "did anything change".
 
 ## Profile schema
 
@@ -45,75 +46,81 @@ ssh-wrapper sync <profile> --mode <模式> [选项]
 {
   "version": 1,
   "profiles": {
-    "<名字>": { "connection": "<连接名>", "kind": "code", "remoteRoot": "...", "...": "..." }
+    "<name>": { "connection": "<connection name>", "kind": "code", "remoteRoot": "...", "...": "..." }
   }
 }
 ```
 
-| 字段 | 默认 | 说明 |
+| Field | Default | Description |
 |---|---|---|
-| `connection` | 必填 | 配置中的连接名 |
-| `kind` | `code` | `code` 或 `artifact` |
-| `localRoot` | — | code 必填（mode=status 除外） |
-| `remoteRoot` | 必填 | 绝对或 `~/` 路径；不能为空或 `/` |
-| `stagingDir` | remote root | 包上传的中转目录 |
-| `include` | `[]` | artifact 白名单；code 的额外包含列表 |
-| `exclude` | `[]` | 扫描与打包时跳过 |
-| `preserve` | `[]` | swap 前从旧树复制的路径；永不删除 |
-| `deny` | `[]` | 永远压过 include |
+| `connection` | required | Connection name from config |
+| `kind` | `code` | `code` or `artifact` |
+| `localRoot` | — | Required for code (except mode=status) |
+| `remoteRoot` | required | Absolute or `~/` path; must not be empty or `/` |
+| `stagingDir` | remote root | Staging directory for package upload |
+| `include` | `[]` | Artifact allowlist; extra includes for code |
+| `exclude` | `[]` | Skipped during scan and packaging |
+| `preserve` | `[]` | Paths copied from the old tree before swap; never deleted |
+| `deny` | `[]` | Always overrides include |
 | `delete` | `none` | `none` / `tracked` / `mirror` |
-| `source` | 自动 | `git` 或 `manifest`，按本地树自动识别 |
+| `source` | auto | `git` or `manifest`, auto-detected from the local tree |
 | `verify` | `{"mode":"count+size"}` | `none` / `count` / `count+size` |
-| `lockTtlSecs` | `1800` | 远程 lease 生命周期 |
-| `preCommands` / `postCommands` | `[]` | 真实同步（非 dry-run）前后在远端执行的命令 |
+| `lockTtlSecs` | `1800` | Remote lease lifetime |
+| `preCommands` / `postCommands` | `[]` | Commands run on the remote before/after a real (non-dry-run) sync |
 
-glob 语法支持 `*`、`**`、`?`；括号 `[...]`/`{...}` 与空模式在校验时直接报错，
-不会静默失效。
+Glob syntax supports `*`, `**`, `?`; bracket `[...]`/brace `{...}` patterns and empty patterns
+error at validation time rather than silently failing.
 
-## Bundle 选项
+## Bundle options
 
-| 字段 | 默认 | 说明 |
+| Field | Default | Description |
 |---|---|---|
-| `format` | `tar.zst` | `tar` / `tar.gz` / `tar.zst`；远端无 zstd 自动回退 tar.gz |
-| `nameTemplate` | `bundle-{sha}.tar.zst` | `{sha}` 替换为 commit 或内容哈希 |
-| `strategy` | `overlay` | `overlay` 原地解压保留热缓存；`swap` 建新树后原子改名切换 |
-| `stripComponents` | `1` | 传给 `tar --strip-components` |
-| `buildInfo` | `true` | 部署树中写入 `BUILD_INFO.txt` |
-| `gitRef` | 无 | 导出 git ref 而非工作树 |
-| `keepPackages` | `2` | staging 目录中保留的包数 |
+| `format` | `tar.zst` | `tar` / `tar.gz` / `tar.zst`; falls back to tar.gz automatically if the remote lacks zstd |
+| `nameTemplate` | `bundle-{sha}.tar.zst` | `{sha}` replaced with the commit or content hash |
+| `strategy` | `overlay` | `overlay` unpacks in place keeping warm caches; `swap` builds a new tree then atomically renames it into place |
+| `stripComponents` | `1` | Passed to `tar --strip-components` |
+| `buildInfo` | `true` | Writes `BUILD_INFO.txt` into the deployed tree |
+| `gitRef` | none | Export a git ref instead of the working tree |
+| `keepPackages` | `2` | Number of packages retained in the staging directory |
 
-- `overlay` 保留既有文件（如构建缓存）；`swap` 是唯一原子切换方式。
-- 工作树打包应用 tar excludes；ref 打包走 `git archive`，未跟踪产物不会进包。
-- 解压前校验归档条目：绝对路径、`..`、`-` 前缀条目一律拒绝。
-- 远端 PATH 需要 `tar`、对应压缩器与 `find`。
+- `overlay` keeps existing files (e.g. build caches); `swap` is the only atomic-switch strategy.
+- Working-tree packaging applies tar excludes; ref packaging uses `git archive`, so untracked output never ships.
+- Archive entries are validated before extraction: absolute paths, `..`, and `-`-prefixed entries are rejected.
+- Remote PATH needs `tar`, the matching compressor, and `find`.
 
-## 删除模式
+## Delete modes
 
-| 模式 | 删除内容 |
+| Mode | What is deleted |
 |---|---|
-| `none` | 不删（默认） |
-| `tracked` | 仅 git 记录为已删除的文件 |
-| `mirror` | 远端有而本地扫描没有的一切（减去 `preserve`）；能清掉旧 bundle 残留 |
+| `none` | Nothing (default) |
+| `tracked` | Only files git records as deleted |
+| `mirror` | Everything present remotely but absent from the local scan (minus `preserve`); can clear old bundle leftovers |
 
-`mirror` 读真实远端树，必须显式 `--allow-delete`；对已有文件但无 manifest 的远端
-根首次运行会告警。本地排除但不在 `preserve` 的文件**会被删除**。删除后修剪空父目录。
+`mirror` reads the real remote tree and requires explicit `--allow-delete`; on a remote root
+that has files but no manifest, the first run warns. Files excluded locally but not in `preserve`
+**are** deleted. Empty parent directories are pruned after deletion.
 
-## Manifest 与并发
+## Manifest and concurrency
 
-- 远端根的 `.ssh-wrapper-sync.json` 记录已部署文件集（size/mtime 毫秒/可选 hash），
-  驱动增量基线与 `status`；从扫描与打包中排除。写入原子化；manifest 损坏会报错
-  并附重建提示，**绝不会静默变成空基线**。
-- 变更模式持有本地 per-profile 锁 + 远程 lease；`status` 与 `--dry-run` 两者都不持有，
-  任何时刻运行都安全。基线写入前复检远端 manifest 指纹，变更即中止。
-- 第二个写入者退出码 `4` + 结构化错误（`sync-lock-held`、`sync-baseline-changed`…）。
-  lease 在阶段边界与长循环中周期性刷新，`lockTtlSecs` 后过期；所有写入者时钟须同步。
-- 不要让两个 profile 指向同一 staging 目录且同名包前缀（keepPackages 非 0 时，
-  修剪会删掉对方上传的包）。
-- incremental 没有远端快照，读者可能看到混合树；需要原子切换用 bundle swap。
+- The remote root's `.ssh-wrapper-sync.json` records the deployed file set (size/mtime in ms/
+  optional hash), driving incremental baselines and `status`; excluded from scans and packages.
+  Writes are atomic; a corrupt manifest errors out with a rebuild hint and **never silently
+  becomes an empty baseline**.
+- Mutating modes hold a local per-profile lock plus a remote lease; `status` and `--dry-run`
+  hold neither and are safe to run at any time. The remote manifest fingerprint is re-checked
+  before baseline writes, aborting on change.
+- A second writer exits with code `4` plus a structured error (`sync-lock-held`,
+  `sync-baseline-changed`, …). The lease is refreshed periodically at stage boundaries and
+  during long loops, expiring after `lockTtlSecs`; all writers' clocks must be in sync.
+- Do not point two profiles at the same staging directory with the same package prefix
+  (with `keepPackages` non-zero, pruning deletes the other's uploaded packages).
+- incremental has no remote snapshot, so readers may see a mixed tree; use bundle swap for
+  atomic switching.
 
-## 故障恢复
+## Failure recovery
 
-- 同步中途失败：直接重跑 `incremental`，差异会重算补齐缺失部分。
-- postCommands 只在全部上传与校验成功后运行。
-- 疑似超时/卡住：先跑只读 `status`（或 `--dry-run`）诊断，不要盲目重试或
-  立刻 `--break-lock`；确认 lease 确实过期/遗留后再用 `--break-lock`。
+- Mid-sync failure: rerun `incremental`; the diff recomputes and fills in missing parts.
+- postCommands run only after all uploads and verification succeed.
+- Suspected timeout/stall: run read-only `status` (or `--dry-run`) first to diagnose; do not
+  blindly retry or immediately `--break-lock`; use `--break-lock` only once the lease is
+  confirmed expired/leftover.
