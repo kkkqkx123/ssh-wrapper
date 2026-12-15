@@ -79,6 +79,7 @@ pub fn is_remote_scratch(relative: &str) -> bool {
         segment == ".git"
             || segment.starts_with(".ssh-wrapper-new.")
             || segment.starts_with(".ssh-wrapper-prev.")
+            || segment.starts_with(".ssh-wrapper-overlay.")
     })
 }
 

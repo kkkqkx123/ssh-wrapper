@@ -9,6 +9,7 @@ pub const CODE_SYNC_LEASE_HELD: &str = "sync-lease-held";
 pub const CODE_SYNC_BASELINE_CHANGED: &str = "sync-baseline-changed";
 pub const CODE_DAEMON_CONNECTION_CLOSED: &str = "daemon-connection-closed";
 pub const CODE_EXEC_CHANNEL_OPEN_FAILED: &str = "exec-channel-open-failed";
+pub const CODE_REMOTE_TOOL_MISSING: &str = "remote-tool-missing";
 
 #[derive(Debug, Clone)]
 pub struct AppError {

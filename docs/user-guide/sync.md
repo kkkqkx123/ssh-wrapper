@@ -73,7 +73,7 @@ skipped rule.
 |---|---|---|
 | `format` | `tar.zst` | `tar`, `tar.gz`, or `tar.zst`; falls back to `tar.gz` when the remote lacks zstd |
 | `nameTemplate` | `bundle-{sha}.tar.zst` | `{sha}` is replaced by the commit or content hash |
-| `strategy` | `overlay` | `overlay` extracts in place; `swap` builds a new tree and renames it into place |
+| `strategy` | `overlay` | `overlay` extracts into a scratch tree then merges into the live root, so a failed extraction never half-overwrites it; `swap` builds a new tree and renames it into place |
 | `stripComponents` | `1` | Passed to `tar --strip-components` |
 | `buildInfo` | `true` | Write `BUILD_INFO.txt` into the deployed tree |
 | `gitRef` | none | Export a git ref instead of the working tree |
@@ -84,6 +84,22 @@ tree wholesale and is the only atomic switch. `worktree` packaging applies the
 tar excludes; ref packaging uses `git archive`, so untracked build output never
 enters the package. Archive entry lists are validated before extraction —
 absolute paths, `..`, and `-`-prefixed entries are rejected.
+
+### Remote environment requirements
+
+`bundle` deploys by running commands on the remote host, so it needs tools there:
+
+| Need | Used by | Required? |
+|---|---|---|
+| `tar` (+ `--strip-components` when `stripComponents > 0`) | extraction, archive listing | Required |
+| `zstd` + `tar --zstd` | `tar.zst` extraction | Optional — falls back to `tar.gz` when absent |
+| `find`, `ls`, `tail`, `xargs`, `mkdir`, `cp`, `mv`, `rm` | scratch cleanup, package retention, swap/rollback | Best-effort / POSIX coreutils |
+| `sha256sum` | `verify.sample` hash checks | Optional — skipped with a warning when absent |
+
+Post-deploy `verify` (count/size) runs over SFTP metadata and does **not** depend
+on remote `find`/`stat`/`awk`. A missing required tool (`tar`, or the strip
+support) fails fast with a structured `remote-tool-missing` error instead of a
+half-finished deploy.
 
 ## Delete modes
 

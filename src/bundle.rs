@@ -1,6 +1,7 @@
 use crate::config::Connection;
 use crate::error::{AppError, AppResult};
 use crate::manifest::{self, Manifest, PathFilter, MANIFEST_FILE};
+use crate::probe::{RemoteCapabilities, CAP_TAR, CAP_TAR_STRIP};
 use crate::ssh::execute_remote_command_with_session_async;
 use crate::utils::{
     ensure_remote_relative, format_bytes, sftp_path, shell_remote_path, REMOTE_SCRATCH_TTL_MS,
@@ -327,17 +328,6 @@ fn build_info_text(root: &Path, sha: &str, reference: &str, manifest: &Manifest)
     .join("\n")
 }
 
-pub async fn probe_remote_zstd(
-    session: &client::Handle<crate::ssh::RusshClient>,
-    connection: &Connection,
-) -> bool {
-    let command = "command -v zstd >/dev/null 2>&1 && tar --help 2>&1 | grep -q -- '--zstd' && echo yes || echo no";
-    match execute_remote_command_with_session_async(session, connection, command, false).await {
-        Ok(output) => output.trim() == "yes",
-        Err(_) => false,
-    }
-}
-
 async fn read_manifest_fingerprint(
     sftp: &SftpSession,
     manifest_remote: &str,
@@ -403,6 +393,18 @@ pub async fn deploy(
 ) -> AppResult<BundleReport> {
     let package_remote = format!("{}/{}", staging_dir.trim_end_matches('/'), built.name);
     if dry_run {
+        let caps = RemoteCapabilities::probe(session, connection).await;
+        let mut needs = vec![CAP_TAR];
+        if opts.strip_components > 0 {
+            needs.push(CAP_TAR_STRIP);
+        }
+        let missing = caps.missing_required(&needs);
+        if !missing.is_empty() {
+            eprintln!(
+                "[sync] dry-run: remote host is missing required tools: {} (a real run would fail)",
+                missing.join(", ")
+            );
+        }
         eprintln!(
             "Would upload {} ({}) to {} and extract into {} [{}]",
             built.name,
@@ -488,20 +490,30 @@ pub async fn deploy(
         staging_dir.trim_end_matches('/'),
         built.sha
     );
+    let overlay_tmp = format!(
+        "{}/.ssh-wrapper-overlay.{}",
+        staging_dir.trim_end_matches('/'),
+        built.sha
+    );
     let script = if opts.strategy == "swap" {
         build_swap_script(opts, root, &package_remote, &new_dir, &prev_dir)
     } else {
-        build_overlay_script(opts, root, &package_remote)
+        build_overlay_script(opts, root, &package_remote, &overlay_tmp)
     };
     if let Err(error) = exec_checked(session, connection, &script).await {
-        if opts.strategy == "swap" {
-            let _ = exec_checked(
-                session,
-                connection,
-                &format!("rm -rf {}", shell_remote_path(&new_dir)),
-            )
-            .await;
-        }
+        // A failed extraction must not leave scratch trees behind; the live root
+        // is only touched by the final merge (overlay) or rename (swap).
+        let scratch = if opts.strategy == "swap" {
+            &new_dir
+        } else {
+            &overlay_tmp
+        };
+        let _ = exec_checked(
+            session,
+            connection,
+            &format!("rm -rf {}", shell_remote_path(scratch)),
+        )
+        .await;
         return Err(error);
     }
     if let Some((lease_path, lease_nonce)) = lease {
@@ -509,17 +521,7 @@ pub async fn deploy(
     }
 
     let expected = built.manifest.file_count();
-    let exact = opts.strategy == "swap" && opts.preserve.is_empty();
-    let verify = verify_remote(
-        session,
-        connection,
-        root,
-        expected,
-        built.manifest.total_bytes(),
-        exact,
-        opts,
-    )
-    .await;
+    let verify = verify_remote(&sftp, root, &built.manifest, opts).await;
     let verified = match verify {
         Ok(verified) => verified,
         Err(error) => {
@@ -578,7 +580,7 @@ pub async fn deploy(
             // Quote the prefix as a literal so config-supplied characters cannot
             // reach the shell; the trailing '*' still globs the package names.
             let cleanup = format!(
-                "set +e; ls -1t {}/{}* 2>/dev/null | tail -n +{} | xargs -r rm -f",
+                "set +e; ls -1t {}/{}* 2>/dev/null | tail -n +{} | xargs rm -f 2>/dev/null",
                 shell_remote_path(staging_dir),
                 shell_remote_path(&prefix),
                 keep
@@ -624,7 +626,7 @@ async fn cleanup_staging_scratch(
     keep_prev: bool,
 ) {
     let ttl_minutes = (REMOTE_SCRATCH_TTL_MS / 60_000).max(1);
-    let mut dir_expr = String::from("-name '.ssh-wrapper-new.*'");
+    let mut dir_expr = String::from("-name '.ssh-wrapper-new.*' -o -name '.ssh-wrapper-overlay.*'");
     if !keep_prev {
         dir_expr.push_str(" -o -name '.ssh-wrapper-prev.*'");
     }
@@ -643,9 +645,20 @@ async fn cleanup_staging_scratch(
     let _ = execute_remote_command_with_session_async(session, connection, &file_command, false).await;
 }
 
-fn build_overlay_script(opts: &BundleOptions, root: &str, package_remote: &str) -> String {
+fn build_overlay_script(
+    opts: &BundleOptions,
+    root: &str,
+    package_remote: &str,
+    overlay_tmp: &str,
+) -> String {
+    // Extract into a scratch tree first, then merge into the live root. A failed
+    // extraction therefore leaves the live root untouched instead of half
+    // overwritten; the merge keeps overlay semantics (old files retained, same
+    // names replaced).
     format!(
-        "set -e; mkdir -p {root}; tar -xf {pkg} -C {root} --strip-components={strip}",
+        "set -e; rm -rf {tmp}; mkdir -p {tmp}; tar -xf {pkg} -C {tmp} --strip-components={strip}; \
+         mkdir -p {root}; cp -a {tmp}/. {root}/; rm -rf {tmp}",
+        tmp = shell_remote_path(overlay_tmp),
         root = shell_remote_path(root),
         pkg = shell_remote_path(package_remote),
         strip = opts.strip_components
@@ -697,56 +710,36 @@ fn build_swap_script(
 }
 
 async fn verify_remote(
-    session: &client::Handle<crate::ssh::RusshClient>,
-    connection: &Connection,
+    sftp: &SftpSession,
     root: &str,
-    expected: usize,
-    expected_bytes: u64,
-    exact: bool,
+    manifest: &Manifest,
     opts: &BundleOptions,
 ) -> AppResult<bool> {
     let mode = opts.verify_mode.as_str();
     if mode == "none" {
-        // verify.mode=none means no remote verification was performed, so the
-        // result is reported as unverified rather than implicitly trusted.
+        // No remote verification was requested, so the result is reported as
+        // unverified rather than implicitly trusted.
         return Ok(false);
     }
-    let count_command = format!(
-        "find {} -type f 2>/dev/null | wc -l",
-        shell_remote_path(root)
-    );
-    if mode.contains("count") {
-        let count = exec_checked(session, connection, &count_command)
-            .await?
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(0);
-        if exact && count != expected {
-            return Err(AppError::new(format!(
-                "Remote file count {} does not match expected {} in {}",
-                count, expected, root
-            )));
-        }
-        if !exact && count < expected {
-            return Err(AppError::new(format!(
-                "Remote file count {} is smaller than expected {} in {}",
-                count, expected, root
-            )));
-        }
-    }
-    if mode.contains("size") && opts.strategy == "swap" && opts.preserve.is_empty() {
-        let size_command = format!(
-            "find {} -type f -exec stat -c %s {{}} + 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}'",
-            shell_remote_path(root)
-        );
-        if let Ok(output) = exec_checked(session, connection, &size_command).await {
-            if let Ok(size) = output.trim().parse::<u64>() {
-                if size != expected_bytes {
-                    return Err(AppError::new(format!(
-                        "Remote byte size {} does not match expected {} in {}",
-                        size, expected_bytes, root
-                    )));
-                }
+    // Existence (count) and size checks run over SFTP metadata. This catches a
+    // mid-extraction failure or a truncated file without depending on remote
+    // `find`/`stat`/`awk`, which are GNU-only on some hosts and were previously
+    // skipped silently when absent.
+    for (relative, file) in &manifest.files {
+        let target = ensure_remote_relative(root, relative)?;
+        let metadata = sftp.metadata(sftp_path(&target)).await.map_err(|error| {
+            AppError::new(format!(
+                "Verification failed, remote file missing {}: {}",
+                target, error
+            ))
+        })?;
+        if mode.contains("size") {
+            let remote = metadata.size.unwrap_or(0);
+            if remote != file.size {
+                return Err(AppError::new(format!(
+                    "Verification failed, size mismatch for {}: expected {} vs remote {}",
+                    relative, file.size, remote
+                )));
             }
         }
     }

@@ -130,15 +130,19 @@ authoritative for it. Do not restate command surfaces in this file.
 
 **Bundle**
 
-- `overlay` extracts in place and keeps warm caches; `swap` builds a new tree
-  and renames it into place, carrying the lease and cleaning up a failed
-  staging tree. `preserve` paths come from the old tree and relax the post-swap
-  file-count check.
+- `overlay` extracts into a scratch tree then merges into the live root, so a
+  failed extraction never leaves the root half-overwritten; `swap` builds a new
+  tree and renames it into place, carrying the lease and cleaning up a failed
+  staging tree. `preserve` paths come from the old tree before a swap.
 - Working-tree packaging applies tar excludes; ref packaging uses `git archive`,
   so untracked output never ships. Archive entry lists are validated before
   extraction.
-- Building and deploying need `tar`, the per-format compressor, and a remote
-  `find` on PATH.
+- Building and deploying need `tar` on the remote host (plus `zstd`/`--zstd`
+  support for `tar.zst`, which falls back to `tar.gz` when absent); build-time
+  compression also needs `tar`/`gzip`/`zstd` locally. Post-deploy verification
+  runs over SFTP metadata, so it does not depend on remote `find`/`stat`/`awk`.
+  A missing required remote tool fails with the structured `remote-tool-missing`
+  error; never silently skip a verification step.
 
 **Runtime and tooling**
 

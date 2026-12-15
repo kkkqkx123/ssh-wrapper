@@ -7,6 +7,7 @@ mod forward;
 mod known_hosts;
 mod manifest;
 mod mcp;
+mod probe;
 mod shell;
 mod ssh;
 mod sync;

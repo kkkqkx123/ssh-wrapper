@@ -20,6 +20,12 @@ calls so an agent can drive a host without hand-building SSH commands.
 | `download` | write | Download a remote file or directory |
 | `apply_patch` | write | Apply a unified diff |
 
+Shell-backed tools depend on programs on the remote host: `grep` needs `grep`
+(GNU grep for `--include`), `glob` and `list_dir --recursive` need `find`, and
+`apply_patch` needs `patch`. File tools (`read_file`, `write_file`, `stat`,
+non-recursive `list_dir`, `upload`, `download`, removing a single file) use SFTP
+and need nothing installed remotely.
+
 The table is defined once in `src/tool/definition.rs`. The authoritative list of
 arguments per tool is the binary's own output:
 

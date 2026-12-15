@@ -75,13 +75,21 @@ pub(crate) async fn bundle_mode(
         .staging_dir
         .clone()
         .unwrap_or_else(|| super::remote::remote_parent(&remote_root));
+    let caps = crate::probe::RemoteCapabilities::probe(session, connection).await;
+    let mut needs = vec![crate::probe::CAP_TAR];
+    if profile.bundle.strip_components > 0 {
+        needs.push(crate::probe::CAP_TAR_STRIP);
+    }
+    let missing = caps.missing_required(&needs);
+    if !missing.is_empty() {
+        return Err(crate::probe::missing_tools_error(&missing));
+    }
     let requested = profile.bundle.format.clone();
     let format = if requested == "tar.zst" {
-        let supported = bundle::probe_remote_zstd(session, connection).await;
-        if !supported {
+        if !caps.tar_zstd {
             eprintln!("[sync] remote tar has no zstd support, falling back to tar.gz");
         }
-        bundle::effective_format(&requested, supported)
+        bundle::effective_format(&requested, caps.tar_zstd)
     } else {
         requested
     };
