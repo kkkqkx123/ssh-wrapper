@@ -124,6 +124,9 @@ authoritative for it. Do not restate command surfaces in this file.
   retry.
 - Uploads are verified per the profile's verify mode; hooks run only after
   success, and dry-run performs no mutation and runs no hooks.
+- `verified` in the sync summary is `true` only when the run actually performed
+  the profile's verify step and it passed; `verify.mode=none` and `--dry-run`
+  report `false` because nothing was verified.
 
 **Bundle**
 

@@ -27,7 +27,6 @@ profile name.
 | `--dry-run` | Print the plan; performs no remote mutation and no history update |
 | `--if-changed` | `incremental`: no changes means exit 0, `changed=false`, no post commands |
 | `--allow-delete` | Required for `delete: mirror` |
-| `--yes` | Do not prompt before deleting remote files |
 | `--keep-prev` | Bundle `swap`: keep the replaced tree |
 | `--break-lock` | Remove an existing or stale remote lease before running |
 | `--json` | Print a machine-readable summary |
@@ -59,7 +58,7 @@ dedicated connection.
 | `deny` | `[]` | Glob list that always wins over `include` |
 | `delete` | `none` | `none`, `tracked`, or `mirror` |
 | `source` | auto | `git` or `manifest`; auto-detected from the local tree |
-| `verify` | `{"mode":"count+size"}` | `none`, `count`, or `count+size` |
+| `verify` | `{"mode":"count+size"}` | `mode`: `none`/`count`/`count+size`; `sample`: also hash-verify N sampled files via remote `sha256sum` (skipped with a warning if unavailable) |
 | `lockTtlSecs` | `1800` | Remote lease lifetime |
 | `bundle` | see below | Bundle options |
 | `preCommands` / `postCommands` | `[]` | Remote shell commands run around a real (non-dry-run) sync |
@@ -99,7 +98,8 @@ removed too. It still requires `--allow-delete`, and it warns on a first run
 against a remote root that already has files but no manifest. Files excluded
 locally but not listed in `preserve` **will** be deleted. Empty parent
 directories are pruned after deletions; creation failures are reported rather
-than ignored.
+than ignored. `--allow-delete` is the only explicit consent for deletion — there
+is no interactive prompt.
 
 ## Manifest
 
@@ -108,6 +108,10 @@ mtime in milliseconds, optional hash) and drives incremental baselines as well a
 `status`. It is excluded from scans and packages. Writes are atomic, a corrupted
 manifest fails with a rebuild hint instead of silently becoming an empty
 baseline, and git-mode baselines only claim files that actually exist remotely.
+The manifest is a *deployment baseline*, not a mirror of the real remote tree:
+files that exist only remotely (overlay leftovers, locally excluded files that
+are not `preserve`d) are absent from it, so `status` will not show them — use
+`incremental --dry-run` with `delete: mirror` to review the deletion set.
 
 ## Concurrency
 
@@ -133,4 +137,7 @@ only after all uploads and verification succeed.
 `--json` prints a summary with the mode, profile, counts, bytes, `dryRun`,
 `verified`, `changed`, plus `verification`, `package`, `diff`, and `concurrency`
 details when applicable. `changed` is the machine-readable "did anything change"
-flag; `--if-changed` is the CI-friendly spelling of the same intent.
+flag; `--if-changed` is the CI-friendly spelling of the same intent. `verified`
+is `true` only when the run actually performed the profile's verify step and it
+passed; `verify.mode=none` and `--dry-run` report `false` because nothing was
+verified.

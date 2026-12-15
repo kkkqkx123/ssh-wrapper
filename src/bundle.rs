@@ -575,10 +575,12 @@ pub async fn deploy(
             .to_string();
         if !prefix.is_empty() {
             let keep = opts.keep_packages + 1;
+            // Quote the prefix as a literal so config-supplied characters cannot
+            // reach the shell; the trailing '*' still globs the package names.
             let cleanup = format!(
                 "set +e; ls -1t {}/{}* 2>/dev/null | tail -n +{} | xargs -r rm -f",
                 shell_remote_path(staging_dir),
-                prefix,
+                shell_remote_path(&prefix),
                 keep
             );
             let _ = exec_checked(session, connection, &cleanup).await;
@@ -705,7 +707,9 @@ async fn verify_remote(
 ) -> AppResult<bool> {
     let mode = opts.verify_mode.as_str();
     if mode == "none" {
-        return Ok(true);
+        // verify.mode=none means no remote verification was performed, so the
+        // result is reported as unverified rather than implicitly trusted.
+        return Ok(false);
     }
     let count_command = format!(
         "find {} -type f 2>/dev/null | wc -l",

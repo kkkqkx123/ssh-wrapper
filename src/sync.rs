@@ -77,7 +77,6 @@ Options:
   --if-changed           incremental: when there is nothing to sync, exit 0,
                          report changed=false and skip post commands (CI-friendly)
   --allow-delete         Required for delete=mirror
-  --yes                  Do not prompt before deleting remote files
   --keep-prev            bundle swap: keep the previous tree for rollback
   --break-lock           Break an existing/stale remote lease before syncing
   --insecure-skip-host-key  Skip host key verification (INSECURE, debugging only)
@@ -119,7 +118,6 @@ pub struct SyncCli {
     pub if_changed: bool,
     pub allow_delete: bool,
     pub json: bool,
-    pub yes: bool,
     pub keep_prev: bool,
     pub break_lock: bool,
 }
@@ -149,7 +147,6 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
         if_changed: false,
         allow_delete: false,
         json: false,
-        yes: false,
         keep_prev: false,
         break_lock: false,
     };
@@ -170,7 +167,6 @@ pub fn parse_sync_args(argv: Vec<String>) -> AppResult<SyncCli> {
             "--all" => cli.all = true,
             "--if-changed" => cli.if_changed = true,
             "--allow-delete" => cli.allow_delete = true,
-            "--yes" => cli.yes = true,
             "--keep-prev" => cli.keep_prev = true,
             "--break-lock" => cli.break_lock = true,
             "--config" => {

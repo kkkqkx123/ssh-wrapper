@@ -2,7 +2,7 @@ use super::lock::{baseline_changed, profile_lock_path, refresh_remote_lease, Rem
 use super::profile::{effective_staging, SyncProfile};
 use super::remote::{
     ensure_remote_dirs, mirror_deletes, prune_remote_empty_dirs, read_remote_file_set,
-    read_remote_manifest, verify_uploaded_files, write_remote_manifest,
+    read_remote_manifest, verify_sampled_hashes, verify_uploaded_files, write_remote_manifest,
 };
 use super::summary::{ConcurrencyStatus, SyncSummary};
 use crate::bundle::{self, BundleOptions};
@@ -259,7 +259,7 @@ pub(crate) async fn incremental_mode(
             files_deleted: 0,
             bytes: 0,
             dry_run: cli.dry_run,
-            verified: true,
+            verified: false,
             changed: false,
             verification: Some(profile.verify.mode.clone()),
             package: None,
@@ -268,7 +268,7 @@ pub(crate) async fn incremental_mode(
         });
     }
 
-    let mut verified = true;
+    let mut verified = false;
     if !cli.dry_run {
         if let Some(active) = lease {
             refresh_remote_lease(session, connection, active).await?;
@@ -307,6 +307,17 @@ pub(crate) async fn incremental_mode(
         if profile.verify.mode != "none" {
             verify_uploaded_files(&sftp, &remote_root, &root, &puts, &profile.verify.mode).await?;
         }
+        if profile.verify.sample > 0 {
+            verify_sampled_hashes(
+                session,
+                connection,
+                &remote_root,
+                &root,
+                &puts,
+                profile.verify.sample,
+            )
+            .await?;
+        }
         let current = manifest::scan_local(&root, &filter, false)?;
         let mut files = current;
         if source == "git" {
@@ -341,7 +352,7 @@ pub(crate) async fn incremental_mode(
             refresh_remote_lease(session, connection, active).await?;
         }
         write_remote_manifest(&sftp, &remote_root, &manifest).await?;
-        verified = profile.verify.mode == "none";
+        verified = profile.verify.mode != "none";
     }
     let _ = sftp.close().await;
 
@@ -424,14 +435,19 @@ pub(crate) async fn artifact_mode(
             verify_uploaded_files(&sftp, &remote_root, &root, &relatives, &profile.verify.mode)
                 .await?;
         }
-        let _ = sftp.close().await;
         if profile.verify.sample > 0 {
-            eprintln!(
-                "[sync] verify.sample={} (per-file hash sampling is future work; count/size verification was applied to all uploaded files)",
-                profile.verify.sample
-            );
+            verify_sampled_hashes(
+                session,
+                connection,
+                &remote_root,
+                &root,
+                &relatives,
+                profile.verify.sample,
+            )
+            .await?;
         }
-        verified = profile.verify.mode == "none";
+        let _ = sftp.close().await;
+        verified = profile.verify.mode != "none";
     }
     Ok(SyncSummary {
         mode: cli.mode.clone(),
@@ -457,6 +473,8 @@ pub(crate) async fn status_mode(
     profile: &SyncProfile,
 ) -> AppResult<SyncSummary> {
     let root = local_root(profile)?;
+    ensure_local_path_allowed(connection, &root)?;
+    let remote_root = profile.remote_root.trim().to_string();
     let filter = PathFilter::new(
         profile.include.clone(),
         profile.exclude.clone(),
@@ -464,20 +482,20 @@ pub(crate) async fn status_mode(
     )?;
     let current = manifest::scan_local(&root, &filter, false)?;
     let sftp = open_sftp_session(session, connection).await?;
-    let (previous, _) = read_remote_manifest(&sftp, &profile.remote_root).await?;
+    let (previous, _) = read_remote_manifest(&sftp, &remote_root).await?;
     let previous = previous.unwrap_or_default();
-    let remote_lease = super::remote::read_lease_status(&sftp, &profile.remote_root).await;
+    let remote_lease = super::remote::read_lease_status(&sftp, &remote_root).await;
     let _ = sftp.close().await;
     let mut stale_scratch = super::remote::list_stale_remote_scratch(
         session,
         connection,
-        &profile.remote_root,
+        &remote_root,
     )
     .await
     .map(|items| items.len())
     .unwrap_or(0);
-    let staging = effective_staging(profile, &profile.remote_root);
-    if staging.trim_end_matches('/') != profile.remote_root.trim().trim_end_matches('/') {
+    let staging = effective_staging(profile, &remote_root);
+    if staging.trim_end_matches('/') != remote_root.trim_end_matches('/') {
         stale_scratch += super::remote::list_stale_remote_scratch(session, connection, &staging)
             .await
             .map(|items| items.len())

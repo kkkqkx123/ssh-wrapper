@@ -313,3 +313,76 @@ pub(crate) fn is_within_root(path: &str, root: &str) -> bool {
     }
     path == root || path.starts_with(&format!("{}/", root))
 }
+
+/// Deterministic, evenly-spaced sample of indices in `0..total`, used by
+/// `verify.sample` so long remote hash checks stay bounded and reproducible.
+pub(crate) fn select_samples(total: usize, sample: usize) -> Vec<usize> {
+    if sample == 0 || total == 0 {
+        return Vec::new();
+    }
+    if sample >= total {
+        return (0..total).collect();
+    }
+    let mut picks: Vec<usize> = (0..sample).map(|i| i * total / sample).collect();
+    picks.sort_unstable();
+    picks.dedup();
+    picks
+}
+
+/// Hash-verify a bounded sample of uploaded files with the remote `sha256sum`.
+/// Falls back to a one-time warning (and success) when the remote host lacks
+/// `sha256sum`, because count/size verification already covered every file.
+pub(crate) async fn verify_sampled_hashes(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
+    remote_root: &str,
+    root: &Path,
+    relatives: &[String],
+    sample: usize,
+) -> AppResult<()> {
+    let picks = select_samples(relatives.len(), sample);
+    if picks.is_empty() {
+        return Ok(());
+    }
+    let root_q = crate::utils::shell_remote_path(remote_root.trim_end_matches('/'));
+    for index in picks {
+        let relative = &relatives[index];
+        let target = ensure_remote_relative(remote_root, relative)?;
+        let local_hash = crate::utils::hash_file(&root.join(relative))?;
+        let rel_q = crate::utils::shell_remote_path(relative);
+        let command = format!("cd {} && sha256sum -- {} 2>/dev/null || true", root_q, rel_q);
+        let output =
+            execute_remote_command_with_session_async(session, connection, &command, false).await?;
+        let remote_hash = output.split_whitespace().next().unwrap_or("");
+        if remote_hash.is_empty() {
+            eprintln!(
+                "[sync] verify.sample: remote sha256sum unavailable for {}; skipping hash sampling (count/size checks still apply)",
+                target
+            );
+            return Ok(());
+        }
+        if !remote_hash.eq_ignore_ascii_case(&local_hash) {
+            return Err(AppError::new(format!(
+                "Verification failed, hash mismatch for {}: local {} vs remote {}",
+                relative, local_hash, remote_hash
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_samples;
+
+    #[test]
+    fn select_samples_bounds_and_dedupes() {
+        assert!(select_samples(10, 0).is_empty());
+        assert!(select_samples(0, 5).is_empty());
+        assert_eq!(select_samples(3, 5), vec![0, 1, 2]);
+        let picks = select_samples(100, 8);
+        assert_eq!(picks.len(), 8);
+        assert!(picks.iter().all(|index| *index < 100));
+        assert!(picks.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+}
