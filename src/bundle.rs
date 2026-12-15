@@ -1,7 +1,7 @@
 use crate::config::Connection;
 use crate::error::{AppError, AppResult};
 use crate::manifest::{self, Manifest, PathFilter, MANIFEST_FILE};
-use crate::probe::{RemoteCapabilities, CAP_TAR, CAP_TAR_STRIP};
+use crate::probe::RemoteCapabilities;
 use crate::ssh::execute_remote_command_with_session_async;
 use crate::utils::{
     ensure_remote_relative, format_bytes, sftp_path, shell_remote_path, REMOTE_SCRATCH_TTL_MS,
@@ -72,12 +72,31 @@ pub struct BundleReport {
     pub remote_root: String,
 }
 
-pub fn effective_format(requested: &str, remote_supports_zstd: bool) -> String {
-    if requested == "tar.zst" && !remote_supports_zstd {
-        "tar.gz".to_string()
-    } else {
-        requested.to_string()
-    }
+/// Pick the bundle format from both ends' compression support. The chain is
+/// `tar.zst -> tar.gz -> tar`; it degrades instead of failing when a compressor
+/// is missing locally or on the remote host.
+pub fn choose_bundle_format(
+    requested: &str,
+    remote_zstd: bool,
+    local_zstd: bool,
+    local_gzip: bool,
+) -> String {
+    let chosen = match requested {
+        "tar.zst" if remote_zstd && local_zstd => "tar.zst",
+        "tar.zst" | "tar.gz" if local_gzip => "tar.gz",
+        "tar.zst" | "tar.gz" => "tar",
+        other => other,
+    };
+    chosen.to_string()
+}
+
+/// Whether an archiver/compressor exists on the local host.
+pub fn local_tool_available(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 pub fn adjust_name(name: &str, format: &str) -> String {
@@ -390,21 +409,10 @@ pub async fn deploy(
     dry_run: bool,
     keep_prev: bool,
     lease: Option<(&str, &str)>,
+    caps: &RemoteCapabilities,
 ) -> AppResult<BundleReport> {
     let package_remote = format!("{}/{}", staging_dir.trim_end_matches('/'), built.name);
     if dry_run {
-        let caps = RemoteCapabilities::probe(session, connection).await;
-        let mut needs = vec![CAP_TAR];
-        if opts.strip_components > 0 {
-            needs.push(CAP_TAR_STRIP);
-        }
-        let missing = caps.missing_required(&needs);
-        if !missing.is_empty() {
-            eprintln!(
-                "[sync] dry-run: remote host is missing required tools: {} (a real run would fail)",
-                missing.join(", ")
-            );
-        }
         eprintln!(
             "Would upload {} ({}) to {} and extract into {} [{}]",
             built.name,
@@ -514,6 +522,15 @@ pub async fn deploy(
             &format!("rm -rf {}", shell_remote_path(scratch)),
         )
         .await;
+        let error = if opts.strategy == "swap" {
+            error
+        } else {
+            error.with_detail(
+                "hint",
+                "overlay merge may have partially updated the remote root; re-run the bundle, \
+                 or use strategy=swap for an atomic switch",
+            )
+        };
         return Err(error);
     }
     if let Some((lease_path, lease_nonce)) = lease {
@@ -521,7 +538,7 @@ pub async fn deploy(
     }
 
     let expected = built.manifest.file_count();
-    let verify = verify_remote(&sftp, root, &built.manifest, opts).await;
+    let verify = verify_remote(session, connection, &sftp, root, &built.manifest, opts, caps).await;
     let verified = match verify {
         Ok(verified) => verified,
         Err(error) => {
@@ -709,11 +726,15 @@ fn build_swap_script(
     script
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_remote(
+    session: &client::Handle<crate::ssh::RusshClient>,
+    connection: &Connection,
     sftp: &SftpSession,
     root: &str,
     manifest: &Manifest,
     opts: &BundleOptions,
+    caps: &RemoteCapabilities,
 ) -> AppResult<bool> {
     let mode = opts.verify_mode.as_str();
     if mode == "none" {
@@ -721,10 +742,37 @@ async fn verify_remote(
         // unverified rather than implicitly trusted.
         return Ok(false);
     }
-    // Existence (count) and size checks run over SFTP metadata. This catches a
-    // mid-extraction failure or a truncated file without depending on remote
-    // `find`/`stat`/`awk`, which are GNU-only on some hosts and were previously
-    // skipped silently when absent.
+    let expected = manifest.file_count();
+    // Count-only verification gets a single round-trip when the host has both
+    // `find` and `wc`; otherwise it falls back to per-file SFTP metadata.
+    if mode == "count" && caps.find && caps.wc {
+        let command = format!(
+            "if [ -d {root} ]; then find {root} -type f 2>/dev/null | wc -l; else echo 0; fi",
+            root = shell_remote_path(root)
+        );
+        let count = exec_checked(session, connection, &command)
+            .await?
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0);
+        let exact = opts.strategy == "swap" && opts.preserve.is_empty();
+        if exact && count != expected {
+            return Err(AppError::new(format!(
+                "Remote file count {} does not match expected {} in {}",
+                count, expected, root
+            )));
+        }
+        if !exact && count < expected {
+            return Err(AppError::new(format!(
+                "Remote file count {} is smaller than expected {} in {}",
+                count, expected, root
+            )));
+        }
+        return Ok(true);
+    }
+    // Correctness-first path: existence (and optional size) checks run over
+    // SFTP metadata, so they never depend on remote `find`/`stat`/`awk` (which
+    // are GNU-only on some hosts and were previously skipped silently).
     for (relative, file) in &manifest.files {
         let target = ensure_remote_relative(root, relative)?;
         let metadata = sftp.metadata(sftp_path(&target)).await.map_err(|error| {
@@ -842,5 +890,26 @@ mod tests {
         assert!(built.manifest.files.contains_key("src/main.rs"));
         assert!(!built.manifest.files.contains_key("target/app"));
         assert!(built.manifest.files.contains_key("Cargo.lock"));
+    }
+
+    #[test]
+    fn choose_bundle_format_degrades_without_compressors() {
+        assert_eq!(choose_bundle_format("tar.zst", true, true, true), "tar.zst");
+        assert_eq!(choose_bundle_format("tar.zst", false, true, true), "tar.gz");
+        assert_eq!(choose_bundle_format("tar.zst", true, false, true), "tar.gz");
+        assert_eq!(choose_bundle_format("tar.zst", false, false, false), "tar");
+        assert_eq!(choose_bundle_format("tar.gz", true, true, false), "tar");
+        assert_eq!(choose_bundle_format("tar", true, true, true), "tar");
+    }
+
+    #[test]
+    fn overlay_script_extracts_to_scratch_then_merges() {
+        let opts = BundleOptions::default();
+        let script = build_overlay_script(&opts, "/srv/app", "/tmp/pkg.tar", "/tmp/.overlay-x");
+        assert!(script.contains("tar -xf"));
+        assert!(script.contains("--strip-components=1"));
+        assert!(script.contains("cp -a"));
+        assert!(script.contains("rm -rf '/tmp/.overlay-x'"));
+        assert!(script.contains("'/srv/app'"));
     }
 }

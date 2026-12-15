@@ -865,7 +865,7 @@ fn from_outcome(tool_name: &str, outcome: ExecOutcome) -> ToolResult {
     let mut result = ToolResult::ok(tool_name)
         .with_exit_code(outcome.exit_code)
         .with_stdout(outcome.stdout)
-        .with_stderr(outcome.stderr)
+        .with_stderr(outcome.stderr.clone())
         .with_truncated(outcome.truncated)
         .with_duration(outcome.duration_ms);
     if let Some(path) = outcome.output_path {
@@ -873,15 +873,55 @@ fn from_outcome(tool_name: &str, outcome: ExecOutcome) -> ToolResult {
     }
     if outcome.exit_code != 0 {
         result.success = false;
-        result.error = Some(
-            ToolError::new(
-                ErrorCode::NonZeroExit,
-                format!("command exited with code {}", outcome.exit_code),
-            )
-            .retryable(false),
-        );
+        // Built-in shell tools run a fixed program (grep/find/patch/rm), so a
+        // 126/127 there means the remote program is missing, not that the user
+        // command failed. `exec` is explicitly excluded: its 127 belongs to the
+        // user's own command.
+        if tool_name != "exec" && is_missing_tool_exit(outcome.exit_code, &outcome.stderr) {
+            let tool = required_remote_tool(tool_name);
+            result.error = Some(ToolError {
+                code: ErrorCode::RemoteToolMissing,
+                message: format!(
+                    "remote tool '{}' is missing or not executable (exit {})",
+                    tool, outcome.exit_code
+                ),
+                retryable: false,
+                hint: Some(format!(
+                    "install '{}' on the remote host, or use an SFTP-backed tool",
+                    tool
+                )),
+            });
+        } else {
+            result.error = Some(
+                ToolError::new(
+                    ErrorCode::NonZeroExit,
+                    format!("command exited with code {}", outcome.exit_code),
+                )
+                .retryable(false),
+            );
+        }
     }
     result
+}
+
+/// True when a shell-backed built-in tool failed because the remote program is
+/// absent (127) or not executable (126), or the shell reported it missing.
+pub(crate) fn is_missing_tool_exit(code: i32, stderr: &str) -> bool {
+    if code == 126 || code == 127 {
+        return true;
+    }
+    let lowered = stderr.to_ascii_lowercase();
+    lowered.contains("command not found") || lowered.contains(": not found")
+}
+
+fn required_remote_tool(tool: &str) -> &'static str {
+    match tool {
+        "grep" => "grep",
+        "glob" | "list_dir" => "find",
+        "apply_patch" => "patch",
+        "remove" => "rm",
+        _ => "the required command",
+    }
 }
 
 fn map_connect_error(message: String) -> ToolError {
@@ -929,4 +969,28 @@ fn opt_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(Value::as_u64)
         .map(|value| value as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_tool_exit_is_detected() {
+        assert!(is_missing_tool_exit(127, "sh: grep: not found"));
+        assert!(is_missing_tool_exit(126, ""));
+        assert!(is_missing_tool_exit(1, "grep: command not found"));
+        assert!(is_missing_tool_exit(2, "find: not found"));
+        assert!(!is_missing_tool_exit(1, "no matches"));
+        assert!(!is_missing_tool_exit(0, ""));
+    }
+
+    #[test]
+    fn required_remote_tool_maps_builtin_tools() {
+        assert_eq!(required_remote_tool("grep"), "grep");
+        assert_eq!(required_remote_tool("glob"), "find");
+        assert_eq!(required_remote_tool("list_dir"), "find");
+        assert_eq!(required_remote_tool("apply_patch"), "patch");
+        assert_eq!(required_remote_tool("remove"), "rm");
+    }
 }

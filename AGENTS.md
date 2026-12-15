@@ -138,11 +138,14 @@ authoritative for it. Do not restate command surfaces in this file.
   so untracked output never ships. Archive entry lists are validated before
   extraction.
 - Building and deploying need `tar` on the remote host (plus `zstd`/`--zstd`
-  support for `tar.zst`, which falls back to `tar.gz` when absent); build-time
-  compression also needs `tar`/`gzip`/`zstd` locally. Post-deploy verification
-  runs over SFTP metadata, so it does not depend on remote `find`/`stat`/`awk`.
-  A missing required remote tool fails with the structured `remote-tool-missing`
-  error; never silently skip a verification step.
+  support for `tar.zst`, which degrades `tar.zst -> tar.gz -> tar` when a
+  compressor is missing on either end); build-time compression uses local
+  `tar`/`gzip`/`zstd`. Post-deploy verification runs over SFTP metadata (or one
+  `find | wc` for `verify.mode=count`), so it does not depend on remote
+  `find`/`stat`/`awk`. A missing required remote tool fails with the structured
+  `remote-tool-missing` error; a probe that cannot run reports a probe failure,
+  never "tools missing". `delete=mirror` must fail hard when the remote lacks
+  `find` rather than deleting nothing silently.
 
 **Runtime and tooling**
 
@@ -152,6 +155,10 @@ authoritative for it. Do not restate command surfaces in this file.
 - Every tool path writes one audit line; oversized results spill to the tool or
   command temp prefix, and command spill files are created owner-only. The stale
   temp sweeper must keep matching those prefixes.
+- Shell-backed built-in tools map remote exit 126/127 to the
+  `remote_tool_missing` tool error so callers can distinguish "install it" from
+  "your command failed"; `exec` is exempt because its 127 belongs to the user's
+  own command.
 - `Cargo.lock` is tracked; commit it with dependency changes.
 
 ## Maintenance

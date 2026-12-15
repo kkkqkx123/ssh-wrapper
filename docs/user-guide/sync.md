@@ -71,9 +71,9 @@ skipped rule.
 
 | Field | Default | Notes |
 |---|---|---|
-| `format` | `tar.zst` | `tar`, `tar.gz`, or `tar.zst`; falls back to `tar.gz` when the remote lacks zstd |
+| `format` | `tar.zst` | `tar`, `tar.gz`, or `tar.zst`; degrades `tar.zst -> tar.gz -> tar` when the local or remote compressor is missing |
 | `nameTemplate` | `bundle-{sha}.tar.zst` | `{sha}` is replaced by the commit or content hash |
-| `strategy` | `overlay` | `overlay` extracts into a scratch tree then merges into the live root, so a failed extraction never half-overwrites it; `swap` builds a new tree and renames it into place |
+| `strategy` | `overlay` | `overlay` extracts into a scratch tree then merges into the live root, so a failed extraction never half-overwrites it; the merge itself is not atomic, so re-run or use `swap` after a merge failure. `swap` builds a new tree and renames it into place |
 | `stripComponents` | `1` | Passed to `tar --strip-components` |
 | `buildInfo` | `true` | Write `BUILD_INFO.txt` into the deployed tree |
 | `gitRef` | none | Export a git ref instead of the working tree |
@@ -92,14 +92,18 @@ absolute paths, `..`, and `-`-prefixed entries are rejected.
 | Need | Used by | Required? |
 |---|---|---|
 | `tar` (+ `--strip-components` when `stripComponents > 0`) | extraction, archive listing | Required |
-| `zstd` + `tar --zstd` | `tar.zst` extraction | Optional — falls back to `tar.gz` when absent |
-| `find`, `ls`, `tail`, `xargs`, `mkdir`, `cp`, `mv`, `rm` | scratch cleanup, package retention, swap/rollback | Best-effort / POSIX coreutils |
+| `zstd` + `tar --zstd` | `tar.zst` extraction | Optional — degrades to `tar.gz`/`tar` when absent |
+| `gzip` | `tar.gz` extraction/decompression | Optional — degrades to `tar` when absent |
+| `find` | `delete=mirror` remote file set, count-only verify | Required for `delete=mirror`; otherwise optional |
+| `ls`, `tail`, `xargs`, `mkdir`, `cp`, `mv`, `rm` | scratch cleanup, package retention, swap/rollback | Best-effort / POSIX coreutils |
 | `sha256sum` | `verify.sample` hash checks | Optional — skipped with a warning when absent |
 
-Post-deploy `verify` (count/size) runs over SFTP metadata and does **not** depend
-on remote `find`/`stat`/`awk`. A missing required tool (`tar`, or the strip
-support) fails fast with a structured `remote-tool-missing` error instead of a
-half-finished deploy.
+Post-deploy `verify` exists in two paths: `verify.mode=count` uses one remote
+`find | wc` round-trip when `find`/`wc` exist; `count+size` and `size` verify
+each manifest entry over SFTP metadata (no remote `find`/`stat`/`awk`, but one
+round-trip per file). A missing required tool (`tar`, the strip support, or
+`find` for `delete=mirror`) fails fast with a structured `remote-tool-missing`
+error instead of a half-finished deploy or a silently empty delete set.
 
 ## Delete modes
 

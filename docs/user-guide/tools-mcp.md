@@ -22,9 +22,11 @@ calls so an agent can drive a host without hand-building SSH commands.
 
 Shell-backed tools depend on programs on the remote host: `grep` needs `grep`
 (GNU grep for `--include`), `glob` and `list_dir --recursive` need `find`, and
-`apply_patch` needs `patch`. File tools (`read_file`, `write_file`, `stat`,
-non-recursive `list_dir`, `upload`, `download`, removing a single file) use SFTP
-and need nothing installed remotely.
+`apply_patch` needs `patch`. When such a program is missing the tool fails with
+the `remote_tool_missing` error code (exit 126/127 under the hood) and a hint
+naming the program, instead of a bare `non_zero_exit`. File tools (`read_file`,
+`write_file`, `stat`, non-recursive `list_dir`, `upload`, `download`, removing a
+single file) use SFTP and need nothing installed remotely.
 
 The table is defined once in `src/tool/definition.rs`. The authoritative list of
 arguments per tool is the binary's own output:

@@ -44,8 +44,8 @@ pub(crate) async fn read_remote_file_set(
         session,
         connection,
         &format!(
-            "cd {} 2>/dev/null && find . -type f || true",
-            crate::utils::shell_remote_path(root)
+            "if [ -d {root} ]; then cd {root} && find . -type f; fi",
+            root = crate::utils::shell_remote_path(root)
         ),
         false,
     )
@@ -149,7 +149,7 @@ pub(crate) async fn list_stale_remote_scratch(
     let root = remote_root.trim_end_matches('/');
     let ttl_minutes = (REMOTE_SCRATCH_TTL_MS / 60_000).max(1);
     let command = format!(
-        "cd {root} 2>/dev/null && find . -type f -mmin +{ttl} \\( {patterns} \\) -print 2>/dev/null || true",
+        "if [ -d {root} ]; then cd {root} && find . -type f -mmin +{ttl} \\( {patterns} \\) -print; fi",
         root = crate::utils::shell_remote_path(root),
         ttl = ttl_minutes,
         patterns = remote_scratch_patterns()

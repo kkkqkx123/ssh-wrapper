@@ -22,6 +22,15 @@ use std::path::{Path, PathBuf};
 const LEASE_REFRESH_EVERY_FILES: usize = 50;
 const LEASE_REFRESH_INTERVAL_MS: u64 = 5 * 60 * 1000;
 
+/// Remote capabilities a bundle deploy requires for the given strip setting.
+pub(crate) fn required_caps(strip_components: usize) -> Vec<&'static str> {
+    let mut needs = vec![crate::probe::CAP_TAR];
+    if strip_components > 0 {
+        needs.push(crate::probe::CAP_TAR_STRIP);
+    }
+    needs
+}
+
 pub(crate) fn local_root(profile: &SyncProfile) -> AppResult<PathBuf> {
     let root = profile
         .local_root
@@ -75,24 +84,36 @@ pub(crate) async fn bundle_mode(
         .staging_dir
         .clone()
         .unwrap_or_else(|| super::remote::remote_parent(&remote_root));
-    let caps = crate::probe::RemoteCapabilities::probe(session, connection).await;
-    let mut needs = vec![crate::probe::CAP_TAR];
-    if profile.bundle.strip_components > 0 {
-        needs.push(crate::probe::CAP_TAR_STRIP);
+    let probe = crate::probe::RemoteCapabilities::probe(session, connection).await;
+    if let Some(error) = &probe.error {
+        return Err(AppError::new(format!(
+            "failed to probe remote capabilities: {}",
+            error
+        )));
     }
-    let missing = caps.missing_required(&needs);
+    let caps = &probe.caps;
+    let missing = caps.missing_required(&required_caps(profile.bundle.strip_components as usize));
     if !missing.is_empty() {
-        return Err(crate::probe::missing_tools_error(&missing));
+        if cli.dry_run {
+            eprintln!(
+                "[sync] dry-run: remote host is missing required tools: {} \
+                 (a real run would fail)",
+                missing.join(", ")
+            );
+        } else {
+            return Err(crate::probe::missing_tools_error(&missing));
+        }
     }
     let requested = profile.bundle.format.clone();
-    let format = if requested == "tar.zst" {
-        if !caps.tar_zstd {
-            eprintln!("[sync] remote tar has no zstd support, falling back to tar.gz");
-        }
-        bundle::effective_format(&requested, caps.tar_zstd)
-    } else {
-        requested
-    };
+    let local_zstd = bundle::local_tool_available("zstd");
+    let local_gzip = bundle::local_tool_available("gzip");
+    let format = bundle::choose_bundle_format(&requested, caps.tar_zstd, local_zstd, local_gzip);
+    if format != requested {
+        eprintln!(
+            "[sync] bundle format {} degraded to {} (compressor unavailable on one side)",
+            requested, format
+        );
+    }
     let opts = BundleOptions {
         format,
         name_template: profile.bundle.name_template.clone(),
@@ -131,6 +152,7 @@ pub(crate) async fn bundle_mode(
         cli.dry_run,
         cli.keep_prev,
         lease_parts,
+        caps,
     )
     .await;
     if let Some(dir) = built.local_path.parent() {
@@ -198,6 +220,17 @@ pub(crate) async fn incremental_mode(
             return Err(AppError::new(
                 "delete=mirror requires --allow-delete and a reviewed --dry-run first",
             ));
+        }
+        let probe = crate::probe::RemoteCapabilities::probe(session, connection).await;
+        if let Some(error) = &probe.error {
+            return Err(AppError::new(format!(
+                "failed to probe remote capabilities: {}",
+                error
+            )));
+        }
+        let missing = probe.caps.missing_required(&[crate::probe::CAP_FIND]);
+        if !missing.is_empty() {
+            return Err(crate::probe::missing_tools_error(&missing));
         }
         let local = manifest::scan_local(&root, &filter, false)?;
         let remote_files = read_remote_file_set(session, connection, &remote_root).await?;
@@ -494,20 +527,32 @@ pub(crate) async fn status_mode(
     let previous = previous.unwrap_or_default();
     let remote_lease = super::remote::read_lease_status(&sftp, &remote_root).await;
     let _ = sftp.close().await;
-    let mut stale_scratch = super::remote::list_stale_remote_scratch(
-        session,
-        connection,
-        &remote_root,
-    )
-    .await
-    .map(|items| items.len())
-    .unwrap_or(0);
+    let mut stale_scratch =
+        match super::remote::list_stale_remote_scratch(session, connection, &remote_root).await {
+            Ok(items) => items.len(),
+            Err(error) => {
+                if !cli.json {
+                    eprintln!(
+                        "[sync] warning: could not scan stale scratch under {}: {}",
+                        remote_root, error
+                    );
+                }
+                0
+            }
+        };
     let staging = effective_staging(profile, &remote_root);
     if staging.trim_end_matches('/') != remote_root.trim_end_matches('/') {
-        stale_scratch += super::remote::list_stale_remote_scratch(session, connection, &staging)
-            .await
-            .map(|items| items.len())
-            .unwrap_or(0);
+        match super::remote::list_stale_remote_scratch(session, connection, &staging).await {
+            Ok(items) => stale_scratch += items.len(),
+            Err(error) => {
+                if !cli.json {
+                    eprintln!(
+                        "[sync] warning: could not scan stale scratch under {}: {}",
+                        staging, error
+                    );
+                }
+            }
+        }
     }
     let lock_path = profile_lock_path(&cli.global.config_path, &cli.profile)?;
     let local_lock_held = FileLockGuard::is_locked_by_other(&lock_path).unwrap_or(false);
@@ -542,4 +587,16 @@ pub(crate) async fn status_mode(
             stale_scratch,
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::required_caps;
+    use crate::probe::{CAP_TAR, CAP_TAR_STRIP};
+
+    #[test]
+    fn required_caps_adds_strip_only_when_needed() {
+        assert_eq!(required_caps(0), vec![CAP_TAR]);
+        assert_eq!(required_caps(1), vec![CAP_TAR, CAP_TAR_STRIP]);
+    }
 }

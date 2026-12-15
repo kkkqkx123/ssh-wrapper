@@ -87,6 +87,12 @@ Options:
 Profiles live in sync.json and reference a connection by name; credentials are
 never stored in sync.json. See the shipped example.sync.json for the schema.
 
+Remote requirements:
+  bundle needs tar on the remote host (+ GNU --strip-components when
+  stripComponents>0, + zstd/--zstd for tar.zst). Missing compressors degrade
+  the format tar.zst -> tar.gz -> tar; a missing required tool fails with the
+  structured remote-tool-missing error. incremental delete=mirror needs find.
+
 Concurrency:
   Mutating modes take a per-profile local lock and a remote lease at remoteRoot.
   status and --dry-run are read-only and take neither (no local sweep either).

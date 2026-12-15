@@ -16,6 +16,7 @@ pub enum ErrorCode {
     NonZeroExit,
     Truncated,
     IoError,
+    RemoteToolMissing,
     Internal,
 }
 
@@ -32,6 +33,7 @@ impl ErrorCode {
             ErrorCode::NonZeroExit => "non_zero_exit",
             ErrorCode::Truncated => "truncated",
             ErrorCode::IoError => "io_error",
+            ErrorCode::RemoteToolMissing => "remote_tool_missing",
             ErrorCode::Internal => "internal",
         }
     }
